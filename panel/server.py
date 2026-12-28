@@ -26,6 +26,9 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from access import Access, AccessDenied  # noqa: E402
+
 BASE_DIR = Path(os.environ.get("BASE_DIR", "/opt"))
 SCRIPT = os.environ.get("DOCKER_SERVICE_BIN", "/usr/local/sbin/docker-service")
 CONF_DIR = Path(os.environ.get("PANEL_CONF_DIR", "/etc/docker-panel"))
@@ -34,6 +37,9 @@ ACCOUNT_FILE = CONF_DIR / "account.json"
 PROXY_NETWORK = os.environ.get("DOCKER_NETWORK", "haproxy_net")
 HOST = os.environ.get("PANEL_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "9180"))
+# Wejście przez tunel Cloudflare; ustawia je docker-service --panel-tunnel.
+DOMAIN = os.environ.get("PANEL_DOMAIN", "").lower()
+LOCAL_HOSTS = {"127.0.0.1", "localhost", HOST}
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC = {
@@ -699,6 +705,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "docker-panel"
     sys_version = ""
     timeout = 30
+    visitor = "-"
 
     def do_GET(self):
         self.dispatch(self.handle_get)
@@ -709,8 +716,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         self.dispatch(self.handle_put)
 
+    def require_allowed_origin(self):
+        """Z zewnątrz tylko przez Cloudflare Access; lokalnie (tunel SSH) tylko po adresie lokalnym."""
+        self.visitor = self.client_address[0]
+        host = self.headers.get("Host", "").lower()
+        name = host.rsplit(":", 1)[0] if ":" in host else host
+        through_cloudflare = any(key.lower().startswith("cf-") for key in self.headers)
+        if name in LOCAL_HOSTS and not through_cloudflare:
+            return
+        if not DOMAIN or name != DOMAIN or self.server.access is None:
+            raise ApiError(403, "Ten adres nie prowadzi do panelu.")
+        try:
+            self.visitor = self.server.access.verify(self.headers.get("Cf-Access-Jwt-Assertion", ""))
+        except AccessDenied as error:
+            self.audit(f"access denied: {error}")
+            raise ApiError(403, "Brak dostępu. Zaloguj się przez Cloudflare Access adresem z listy.") from None
+
     def dispatch(self, handler):
         try:
+            self.require_allowed_origin()
             handler()
         except ApiError as error:
             self.send_json(error.status, {"error": error.message})
@@ -1076,7 +1100,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def audit(self, message):
-        print(f"audit client={self.client_address[0]} {message}", flush=True)
+        print(f"audit client={self.visitor} {message}", flush=True)
 
     def log_request(self, code="-", size="-"):
         pass
@@ -1118,6 +1142,8 @@ def main():
     init_token()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
+    team, audience, emails = (os.environ.get(key, "") for key in ("ACCESS_TEAM", "ACCESS_AUD", "ACCESS_EMAILS"))
+    server.access = Access(team, audience, emails.split(",")) if DOMAIN and team and audience and emails else None
     print(f"Panel: http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()

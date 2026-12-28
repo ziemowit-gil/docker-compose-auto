@@ -38,10 +38,14 @@ case "$1" in
   exec) if [[ $2 == haproxy ]]; then shift 2; exec "$@"; fi; [[ ! -f "$STUB_STATE/no-bash" ]] ;;
   stats) for f in "$C"/*; do [[ "$(cat "$f")" != running ]] || printf '%s\t%s\t%s\n' "${f##*/}" "1.25%" "48.5MiB / 512MiB"; done ;;
   logs) echo "przykładowy log kontenera" ;;
-  ps) for f in "$C"/*; do [[ -f $f ]] && printf '%s\t%s\tUp 2 minutes\n' "${f##*/}" "$(cat "$f")"; done; exit 0 ;;
+  ps) if [[ "$*" == *.Ports* ]]; then cat "$STUB_STATE/docker-ports" 2>/dev/null; exit 0; fi
+    for f in "$C"/*; do [[ -f $f ]] && printf '%s\t%s\tUp 2 minutes\n' "${f##*/}" "$(cat "$f")"; done; exit 0 ;;
   compose)
     shift; name=""; file=""
     while [[ $1 == -* ]]; do case $1 in -p) name=$2 ;; -f) file=$2 ;; esac; shift 2; done
+    if [[ "$PWD" == *panel-tunnel ]]; then
+      if [[ "$*" == "up -d" ]]; then echo running >"$C/dks-panel-tunnel"; else rm -f "$C/dks-panel-tunnel"; fi; exit 0
+    fi
     if [[ "$*" == "up -d cloudflared" ]]; then echo running >"$C/cloudflared"; exit 0; fi
     if [[ "$*" == "rm -sf cloudflared" ]]; then rm -f "$C/cloudflared"; exit 0; fi
     if [[ "$*" == "up -d haproxy" ]]; then

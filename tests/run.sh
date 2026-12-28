@@ -2,7 +2,7 @@
 # Testy na atrapach (bez Dockera, HAProxy i roota): bash tests/run.sh [część...]
 # Części nie zależą od siebie i działają równolegle, każda we własnym katalogu.
 set -uo pipefail
-PARTS=(nginx webports core recovery frontend container networks tls ports firewall volumes links internal limits notify update users backup cloudflare panel operations account)
+PARTS=(nginx webports core recovery frontend container networks tls ports firewall volumes links internal limits notify update users backup cloudflare access paneltunnel panel operations account)
 
 if [[ "${1:-}" != "--part" ]]; then
   [[ $# -eq 0 ]] || PARTS=("$@")
@@ -302,7 +302,20 @@ check "zapora nie włączona" fails grep -q 'ufw enable' "$STUB_STATE/calls"
 check "ponowienie z --tunnel" fw --tunnel
 check "80 zamknięte" fails grep -q '80' "$STUB_STATE/ufw"
 check "jeden blok" count '# BEGIN docker-service' "$UFW_DIR/after.rules" 1
-check "zły port odrzucony" fails fw --allow 99999
+for bad in 99999 20:10 53/icmp 80@x 10000:/udp; do check "reguła $bad odrzucona" fails fw --allow $bad; done
+printf '51.0.0.1:5070->5070/udp, 51.0.0.1:10000-10059->10000-10059/udp, 127.0.0.1:3500->80/tcp\n0.0.0.0:80->80/tcp, [::]:80->80/tcp\n5432/tcp\n' >"$STUB_STATE/docker-ports"
+before="$(cat "$UFW_DIR/after.rules" "$STUB_STATE/ufw")"
+check "pominięty port kontenera zatrzymuje skrypt" fails fw
+check "gotowa podpowiedź" grep -q 'Dopisz: --allow 10000:10059/udp --allow 5070/udp (' "$OUT"
+check "nic nie zmieniono" test "$(cat "$UFW_DIR/after.rules" "$STUB_STATE/ufw")" = "$before"
+check "UDP i zakres" fw --allow 5070/udp --allow 10000:10059/udp@198.51.100.0/24
+check "zakres w DOCKER-USER" grep -q -- '-p udp .*--ctorigdstport 10000:10059 -s 198.51.100.0/24 -j RETURN' "$UFW_DIR/after.rules"
+check "zakres w ufw" grep -q 'allow from 198.51.100.0/24 to any port 10000:10059 proto udp' "$STUB_STATE/ufw"
+check "świadoma blokada" fw --block-published
+rm "$STUB_STATE/docker-ports"
+printf "ufw limit 22/tcp comment 'SSH'\n" >"$STUB_STATE/ufw"
+fw --tunnel; check "limit SSH nie zamieniony na allow" fails grep -q 'allow 22' "$STUB_STATE/ufw"
+echo "ufw allow 22/tcp comment 'ssh'" >>"$STUB_STATE/ufw"
 check "usunięcie zapory" fw --remove
 check "after.rules jak na początku" cmp -s "$UFW_DIR/after.rules" "$ROOT/after.orig"
 check "SSH nadal otwarte" grep -q "allow 22/tcp" "$STUB_STATE/ufw"
@@ -479,8 +492,15 @@ check "sprawdzenie" ds --check
 export NGINX_HTTPS_LISTEN='127.0.0.1:82 proxy_protocol;127.0.0.1:81 proxy_protocol'
 printf 'frontend f\n  bind *:443,:::443 ssl crt /etc/haproxy/a.pem alpn h2\n' >"$HAPROXY_CFG"
 check "TLS bez katalogu w HAProxy odrzucone" fails ds -n bbb -i nginx -m subdomain -d b.example.com -p 80 --tls
-check "instrukcja" grep -q "Dopisz raz 'crt $ROOT/certs/'" "$OUT"
-sed -i.bak "s#a.pem#a.pem crt $ROOT/certs/#" "$HAPROXY_CFG"
+check "instrukcja" grep -q -- '--setup-haproxy-certs' "$OUT"
+touch "$STUB_STATE/fail-reload"; before="$(cat "$HAPROXY_CFG")"
+check "nieudane przeładowanie HAProxy" fails ds --setup-haproxy-certs
+check "haproxy.cfg przywrócony" test "$(cat "$HAPROXY_CFG")" = "$before"
+rm "$STUB_STATE/fail-reload"
+check "podpięcie certyfikatów" ds --setup-haproxy-certs
+check "domyślny certyfikat nadal pierwszy" grep -q "ssl crt /etc/haproxy/a.pem crt $ROOT/certs/ alpn h2" "$HAPROXY_CFG"
+check "ponowienie" ds --setup-haproxy-certs
+check "bez duplikatu" test "$(grep -o "crt $ROOT/certs/" "$HAPROXY_CFG" | wc -l)" -eq 1
 check "TLS w HAProxy przed nginx" ds -n bbb -i nginx -m subdomain -d b.example.com -p 80 --tls
 B="$NGINX_CONFD/docker-service-bbb.conf"
 check "nasłuch z proxy_protocol" grep -q 'listen 127.0.0.1:81 proxy_protocol;' "$B"
@@ -489,6 +509,9 @@ check "adres klienta z proxy_protocol" grep -q 'real_ip_header proxy_protocol' "
 check "HAProxy tylko przeładowany" test "$(grep -c 'systemctl reload haproxy' "$STUB_STATE/calls")" -ge 1 -a "$(grep -c 'systemctl restart haproxy' "$STUB_STATE/calls")" -eq 0
 check "haproxy.cfg bez zmian" grep -q "a.pem crt $ROOT/certs/ alpn" "$HAPROXY_CFG"
 check "Cloudflare za proxy_protocol odrzucone" fails ds -n bbb --cloudflare
+cp "$HAPROXY_CFG" "$ROOT/dobry.cfg"; sed -i.bak "s# crt $ROOT/certs/##" "$HAPROXY_CFG"
+ds --check; check "alert po nadpisaniu haproxy.cfg" grep -q 'przestał czytać certyfikaty dks' "$OUT"
+cp "$ROOT/dobry.cfg" "$HAPROXY_CFG"
 check "usunięcie" ds --remove bbb --yes
 check "plik usunięty" fails test -e "$B"
 check "cudza strona nietknięta" test -f "$ROOT/nginx/sites/stara"
@@ -559,6 +582,47 @@ ds --backup-all; check "nieudana kopia" grep -q 'kopii zapasowej: app db' <(pyth
 check "wyłączenie" config '{"webhook":null}'
 check "ustawienia usunięte" fails test -e "$NOTIFY_FILE"
 check "e-mail" python3 -B "$TESTS/notify_test.py"
+}
+
+test_access() { python3 -B "$TESTS/access_test.py" || FAILED=1; }
+
+test_paneltunnel() {
+export PANEL_CONF_DIR="$ROOT/panel" PANEL_CONTROL="$ROOT/restart-panel"
+P=$((20000 + RANDOM % 9000)); mkdir -p "$PANEL_CONF_DIR"; echo "PANEL_PORT=$P" >"$PANEL_CONF_DIR/panel.env"
+cat >"$PANEL_CONTROL" <<EOF
+[[ ! -f "$ROOT/panel.pid" ]] || kill "\$(cat "$ROOT/panel.pid")" 2>/dev/null
+unset PANEL_DOMAIN ACCESS_TEAM ACCESS_AUD ACCESS_EMAILS; set -a; source "$PANEL_CONF_DIR/panel.env"; set +a
+[[ ! -f "$ROOT/stary-panel" ]] || PANEL_DOMAIN=
+[[ ! -f "$ROOT/dziurawy" ]] || { echo 'import http.server,sys;http.server.test(http.server.SimpleHTTPRequestHandler,port=int(sys.argv[1]),bind="127.0.0.1")' >"$ROOT/d.py"; python3 -B "$ROOT/d.py" "$P" >/dev/null 2>&1 9>&- & echo \$! >"$ROOT/panel.pid"; exit 0; }
+python3 -B "$TESTS/../panel/server.py" >/dev/null 2>&1 9>&- & echo \$! >"$ROOT/panel.pid"
+EOF
+trap 'kill $(cat "$ROOT/panel.pid") 2>/dev/null; rm -rf "$ROOT"' EXIT
+AUD="$(printf 'a%.0s' $(seq 64))"
+TT="$(printf '{"a":"%032d","t":"11111111-2222-3333-4444-555555555555","s":"x"}' 7 | base64 | tr -d '\n')"
+pt() { local t=$1; shift; printf '%s' "$t" | bash "$DS" "$@" >"$OUT" 2>&1; }
+opts=(--access-team zespol --access-aud "$AUD" --access-email ania@example.com --access-email jan@example.com)
+R="$STUB_STATE/containers/dks-panel-tunnel"
+check "bez listy adresów odrzucone" fails pt "$TT" --panel-tunnel panel.example.com --access-team zespol --access-aud "$AUD"
+check "zły AUD odrzucony" fails pt "$TT" --panel-tunnel panel.example.com --access-team zespol --access-aud abc --access-email a@b.pl
+check "zły token odrzucony" fails pt abc --panel-tunnel panel.example.com "${opts[@]}"
+check "ustawienia nietknięte" test "$(cat "$PANEL_CONF_DIR/panel.env")" = "PANEL_PORT=$P"
+touch "$ROOT/dziurawy"
+check "panel bez ochrony nie dostaje tunelu" fails pt "$TT" --panel-tunnel panel.example.com "${opts[@]}"
+check "tunel nie wystartował" fails test -e "$R"
+rm "$ROOT/dziurawy"
+check "tunel do panelu" pt "$TT" --panel-tunnel panel.example.com "${opts[@]}"
+check "działa" test -e "$R"
+check "podpowiedź trasy" grep -q "panel.example.com -> http://127.0.0.1:$P" "$OUT"
+check "lista adresów zapisana" grep -qx 'ACCESS_EMAILS=ania@example.com,jan@example.com' "$PANEL_CONF_DIR/panel.env"
+check "token tylko dla roota" test "$(ls -l "$PANEL_TUNNEL_DIR/.env" | cut -c1-10)" = "-rw-------"
+check "bez publikowanych portów" fails grep -q 'ports:' "$PANEL_TUNNEL_DIR/compose.yaml"
+check "token nie trafia do argumentów" fails grep -q "$TT" "$STUB_STATE/calls"
+check "zmiana listy bez podawania tokenu" pt "" --panel-tunnel panel.example.com --access-team zespol --access-aud "$AUD" --access-email jan@example.com
+check "nowa lista" grep -qx 'ACCESS_EMAILS=jan@example.com' "$PANEL_CONF_DIR/panel.env"
+rm "$R"; ds --check; check "alert o tunelu" grep -q 'Tunel do panelu nie działa' "$OUT"
+check "wyłączenie" ds --panel-tunnel off
+check "ustawienia usunięte" test "$(cat "$PANEL_CONF_DIR/panel.env")" = "PANEL_PORT=$P"
+check "token usunięty" fails test -e "$PANEL_TUNNEL_DIR"
 }
 
 test_users() {

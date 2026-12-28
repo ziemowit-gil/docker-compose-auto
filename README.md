@@ -186,6 +186,32 @@ Zapomniane hasło wymaga założenia konta od nowa. Usługi zostają bez zmian:
 sudo docker-panel --reset-account
 ```
 
+### Panel przez tunel Cloudflare (opcjonalnie)
+
+Domyślnie do panelu wchodzisz przez SSH. Jeśli wolisz zwykły adres, np. `https://panel.example.com`, włącz osobny tunel Cloudflare. Serwer nie otwiera wtedy żadnego portu, a przed panelem stoi logowanie Cloudflare Access, dopiero za nim konto i 2FA.
+
+**1. W Cloudflare utwórz aplikację Access, zanim powstanie tunel.** Zero Trust → Access controls → Applications → „Create new application” → „Self-hosted and private”. Podaj adres panelu i dodaj regułę „Allow” dla konkretnych adresów e-mail. Skopiuj „Application Audience (AUD) Tag” z dodatkowych ustawień aplikacji.
+
+**2. Utwórz osobny tunel** (Networking → Tunnels) i skopiuj jego token.
+
+**3. Na serwerze uruchom polecenie.** Zapyta o token tunelu i nie pokaże go na ekranie:
+
+```bash
+sudo dks --panel-tunnel panel.example.com --access-team NAZWA-ZESPOLU --access-aud AUD --access-email ania@example.com --access-email jan@example.com
+```
+
+`NAZWA-ZESPOLU` to początek adresu `….cloudflareaccess.com`.
+
+**4. Dodaj trasę tunelu** („Published application”): adres panelu z usługą `http://127.0.0.1:9180`. Z [tokenem API](#token-api) `dks` zrobi to sam.
+
+Panel sam sprawdza podpis Cloudflare Access i listę adresów. Jeśli reguły w Cloudflare zostaną źle ustawione albo usunięte, nikt nie zobaczy nawet ekranu logowania. `dks` nie włączy też tunelu, dopóki panel nie odmówi wejścia bez Access. Wejście przez SSH działa nadal, na wypadek awarii.
+
+Żeby zmienić listę osób, podaj polecenie jeszcze raz z pełną listą; zapisany token zostaje. Wyłączenie:
+
+```bash
+sudo dks --panel-tunnel off
+```
+
 ## Terminal
 
 Strona pod domeną, z certyfikatem:
@@ -268,6 +294,8 @@ Do wnętrza kontenera wejdziesz aliasem o nazwie usługi, np. `blog`, po ponowny
 | `dks --notify-test` | Wysyła próbny alert. |
 | `dks --docker-users` | Kto ma dostęp do Dockera. Zmiany: `--docker-user-add`, `--docker-user-remove`. |
 | `dks --tunnel on`, `off` | Włącza lub wyłącza tunel Cloudflare. |
+| `dks --setup-haproxy-certs` | Podpina certyfikaty `dks` w HAProxy stojącym przed nginx. |
+| `dks --panel-tunnel DOMENA` | Wejście do panelu przez tunel Cloudflare. `off` je wyłącza. |
 | `dks --registry DOMENA` | Uruchamia rejestr obrazów. |
 | `dks --registry-gc` | Zwalnia miejsce po usuniętych obrazach. |
 | `dks --renew-certs` | Odnawia certyfikaty (normalnie robi to timer). |
@@ -321,7 +349,10 @@ Porty otwierane przez Dockera omijają zwykłe reguły ufw. Ten skrypt to uwzgl�
 sudo docker-service-firewall --allow 5432@203.0.113.7/32
 ```
 
-`5432@203.0.113.7/32` wpuszcza do bazy tylko jeden adres. Przy tunelu Cloudflare dodaj `--tunnel`, a 80 i 443 zostaną zamknięte. Za każdym razem podawaj pełną listę portów, bo zastępuje ona poprzednią.
+`5432@203.0.113.7/32` wpuszcza do bazy tylko jeden adres. Dla telefonii lub gier podaj UDP i zakres, np. `--allow 10000:10059/udp`.
+
+Jeśli kontener ma dziś publiczny port, którego nie ma na liście, skrypt niczego nie zmieni i pokaże, co dopisać. Świadomą blokadę takich portów włącza `--block-published`. Istniejąca reguła SSH, np. ostrzejsze `limit`, zostaje bez zmian.
+ Przy tunelu Cloudflare dodaj `--tunnel`, a 80 i 443 zostaną zamknięte. Za każdym razem podawaj pełną listę portów, bo zastępuje ona poprzednią.
 
 Skrypt nie włącza zapory. Najpierw sprawdź, czy na liście jest Twój port SSH:
 
@@ -349,33 +380,17 @@ Gdy na serwerze działa już nginx, `dks` nie stawia własnego HAProxy, tylko do
 
 ### Serwer z BigBlueButton
 
-BigBlueButton trzyma port 443 przez HAProxy, które oddaje strony do nginx na porty 81 i 82. W `/etc/docker-service.conf` odkomentuj:
+BigBlueButton trzyma port 443 przez HAProxy, które oddaje strony do nginx. `install.sh --nginx` rozpoznaje taki układ i sam zapisuje potrzebne ustawienie.
 
-```
-NGINX_HTTPS_LISTEN='127.0.0.1:82 proxy_protocol;127.0.0.1:81 proxy_protocol'
-```
-
-Żeby działało `--tls`, dopisz **raz** katalog certyfikatów do linii `bind` z portem 443 w `/etc/haproxy/haproxy.cfg`, przed `alpn`:
-
-```
-crt /etc/docker-service-certs/
-```
-
-Katalog musi istnieć, zanim sprawdzisz i przeładujesz HAProxy:
+Żeby działało `--tls`, podepnij raz certyfikaty `dks` w HAProxy:
 
 ```bash
-sudo install -d -m 700 /etc/docker-service-certs
+sudo dks --setup-haproxy-certs
 ```
 
-```bash
-sudo haproxy -c -f /etc/haproxy/haproxy.cfg
-```
+Polecenie dopisuje jeden katalog do linii `bind` z portem 443, sprawdza konfigurację i przeładowuje HAProxy bez zrywania połączeń. Domyślny certyfikat się nie zmienia, a przy błędzie wraca poprzedni plik.
 
-```bash
-sudo systemctl reload haproxy
-```
-
-Aktualizacja BigBlueButton może tę linię nadpisać. `--tls` przypomni o niej przy następnej usłudze, ale strony z certyfikatami z `dks` do tego czasu pokażą ostrzeżenie w przeglądarce. Opcja `--cloudflare` w tym układzie nie działa. Pierwszą zmianę zrób poza godzinami spotkań.
+Aktualizacja BigBlueButton może tę zmianę nadpisać i strony z `dks` pokażą wtedy ostrzeżenie. Jeśli masz włączone [alerty](#alerty), dostaniesz wiadomość; wystarczy ponowić powyższe polecenie. Opcja `--cloudflare` w tym układzie nie działa. Pierwszą zmianę zrób poza godzinami spotkań.
 
 ## HAProxy na hoście
 
@@ -421,6 +436,10 @@ Panel projektowano zgodnie z WCAG 2.1 AA: działa z klawiatury, w obu motywach m
 ## Odinstalowanie
 
 Najpierw usuń usługi przez `sudo dks --remove NAZWA`. Potem:
+
+```bash
+sudo dks --panel-tunnel off
+```
 
 ```bash
 sudo docker-service-firewall --remove

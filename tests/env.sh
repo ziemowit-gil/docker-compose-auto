@@ -13,6 +13,7 @@ export SERVICE_BACKUP_DIR="$ROOT/service-backups"
 export NOTIFY_FILE="$ROOT/notify.json" NOTIFY_HELPER="$TESTS/../notify.py" STATE_DIR="$ROOT/check-state"
 export DISK_ALERT_PERCENT=101  # wynik nie może zależeć od dysku, na którym idą testy
 export NGINX_CONFD="$ROOT/nginx/conf.d"
+export PANEL_TUNNEL_DIR="$ROOT/dks-panel-tunnel"
 unset SUDO_USER
 export CERTBOT_DIR="$ROOT/letsencrypt" ACME_WEBROOT="$ROOT/acme"
 mkdir -p "$BASE_DIR" "$ROOT/haproxy" "$STUB_STATE/home"

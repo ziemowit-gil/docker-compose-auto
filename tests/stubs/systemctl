@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 echo "systemctl $*" >>"$STUB_STATE/calls"
+if [[ "$*" == "restart docker-panel" && -n "${PANEL_CONTROL:-}" ]]; then bash "$PANEL_CONTROL"; exit; fi
 case "$1" in
   cat) echo '[Service]'; cat "$HAPROXY_DROPIN" 2>/dev/null; exit 0 ;;
   reload) [[ ! -f "$STUB_STATE/fail-reload" ]] ;;

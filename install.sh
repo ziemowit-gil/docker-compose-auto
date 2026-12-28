@@ -25,7 +25,7 @@ install_panel() {
   command -v python3 >/dev/null || die "Panel wymaga python3."
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || die "Panel wymaga Pythona 3.8 lub nowszego."
   install -d -m 755 "$LIB" "$LIB/static"
-  install -m 644 "$SRC/panel/server.py" "$LIB/server.py"
+  install -m 644 "$SRC/panel/server.py" "$SRC/panel/access.py" "$LIB/"
   install -m 644 "$SRC"/panel/static/* "$LIB/static/"
   install -d -m 700 "$CONF"
   printf '#!/bin/sh\nexec python3 %s/server.py "$@"\n' "$LIB" >/usr/local/sbin/docker-panel
@@ -69,7 +69,17 @@ install_nginx_mode() {
   docker compose version >/dev/null 2>&1 || die "Brak Docker Compose v2."
   command -v nginx >/dev/null || die "Na serwerze nie ma nginx."
   nginx -t || die "Obecna konfiguracja nginx zawiera błędy."
+  local listen="" fresh=1
+  if grep -Eq '^PROXY=nginx' /etc/docker-service.conf 2>/dev/null; then fresh=0; fi
   config_from "$SRC/nginx/docker-service.conf" '^PROXY=nginx'
+  # BigBlueButton: port 443 ma HAProxy, a nginx słucha za nim z proxy_protocol.
+  if ss -Hltnp 'sport = :443' | grep -q '"haproxy"'; then
+    listen="$(nginx -T 2>/dev/null | sed -nE 's/^[[:space:]]*listen[[:space:]]+(127\.0\.0\.1:[0-9]+)[^;]*proxy_protocol.*/\1 proxy_protocol/p' | sort -u | paste -sd ';' -)"
+  fi
+  if [[ -n "$listen" && $fresh -eq 1 ]]; then
+    printf "\n# Wykryte przy instalacji: HAProxy przed nginx\nNGINX_HTTPS_LISTEN='%s'\n" "$listen" >>/etc/docker-service.conf
+    echo "Wykryto HAProxy przed nginx ($listen). Żeby używać --tls, uruchom raz: sudo dks --setup-haproxy-certs"
+  fi
   systemctl daemon-reload
   systemctl enable --now docker-service-renew.timer
 }

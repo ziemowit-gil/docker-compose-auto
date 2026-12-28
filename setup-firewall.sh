@@ -9,7 +9,8 @@ readonly BEGIN_MARK="# BEGIN docker-service"
 readonly END_MARK="# END docker-service"
 readonly COMMENT="docker-service"
 
-INTERFACE="" SSH_PORTS="" WEB=1 REMOVE=0
+RULE_PORT="" RULE_PROTO="" RULE_FROM=""
+INTERFACE="" SSH_PORTS="" WEB=1 REMOVE=0 BLOCK_PUBLISHED=0
 ALLOW=()
 WORK_DIR=""
 
@@ -20,8 +21,12 @@ usage() {
   cat <<'EOT'
 Użycie: docker-service-firewall [opcje]
 
-  --allow PORT[@CIDR]   dodatkowy port TCP, opcjonalnie tylko z podanej sieci;
-                        można powtarzać, np. --allow 5432@203.0.113.7/32
+  --allow REGUŁA        dodatkowy port, można powtarzać:
+                          8080                      TCP
+                          10000:10059/udp           zakres UDP
+                          5432@203.0.113.7/32       tylko z podanej sieci
+  --block-published     zablokuj też porty opublikowane przez Dockera, których nie
+                        ma na liście (bez tego skrypt o nich ostrzega i nic nie zmienia)
   --tunnel              ruch wchodzi tunelem Cloudflare, zamknij 80 i 443
   --ssh-port PORT       port SSH (domyślnie odczytany z sshd)
   --interface NAZWA     interfejs internetowy (domyślnie z trasy domyślnej)
@@ -33,24 +38,39 @@ EOT
 
 valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
 
+# Rozbija regułę PORT[:PORT][/tcp|/udp][@CIDR] na RULE_PORT, RULE_PROTO i RULE_FROM.
+parse_rule() {
+  local rest=$1
+  RULE_FROM="" RULE_PROTO=tcp
+  if [[ "$rest" == *@* ]]; then RULE_FROM="${rest#*@}" rest="${rest%%@*}"; fi
+  if [[ "$rest" == */* ]]; then RULE_PROTO="${rest#*/}" rest="${rest%%/*}"; fi
+  RULE_PORT="$rest"
+}
+
+valid_rule() {
+  parse_rule "$1"
+  [[ "$RULE_PROTO" == "tcp" || "$RULE_PROTO" == "udp" ]] || return 1
+  valid_port "${RULE_PORT%%:*}" && valid_port "${RULE_PORT#*:}" || return 1
+  (( ${RULE_PORT%%:*} <= ${RULE_PORT#*:} )) || return 1
+  [[ "$1" != *@* ]] || valid_cidr "$RULE_FROM"
+}
+
 valid_cidr() {
   [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ || ( "$1" == *:* && "$1" =~ ^[0-9a-fA-F:]+(/[0-9]{1,3})?$ ) ]]
 }
 
 parse_args() {
-  local port
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help) usage; exit 0 ;;
       --tunnel) WEB=0; shift; continue ;;
       --remove) REMOVE=1; shift; continue ;;
+      --block-published) BLOCK_PUBLISHED=1; shift; continue ;;
     esac
     [[ $# -ge 2 ]] || die "Nieznana opcja lub brak wartości: $1 (zobacz --help)"
     case "$1" in
       --allow)
-        port="${2%%@*}"
-        valid_port "$port" || die "Nieprawidłowy port: '$2'"
-        [[ "$2" != *@* ]] || valid_cidr "${2#*@}" || die "Nieprawidłowa sieć: '$2'"
+        valid_rule "$2" || die "Nieprawidłowa reguła: '$2' (np. 8080, 10000:10059/udp, 5432@203.0.113.7/32)"
         ALLOW+=("$2") ;;
       --ssh-port) valid_port "$2" || die "Nieprawidłowy port SSH: '$2'"; SSH_PORTS=$2 ;;
       --interface) INTERFACE=$2 ;;
@@ -71,6 +91,44 @@ detect_defaults() {
   [[ "$INTERFACE" =~ ^[a-zA-Z0-9_.@-]+$ ]] || die "Nie znam interfejsu internetowego. Podaj go przez --interface."
 }
 
+# Publiczne porty kontenerów w składni --allow (bez 127.0.0.1)
+published_ports() {
+  command -v docker >/dev/null 2>&1 || return 0
+  docker ps --format '{{.Ports}}' | tr ',' '\n' | sed 's/^ *//' | awk '
+    /->/ {
+      split($0, side, "->"); left = side[1]; proto = side[2]; sub(/.*\//, "", proto)
+      port = left; sub(/.*:/, "", port); addr = substr(left, 1, length(left) - length(port) - 1)
+      if (addr ~ /^127\./ || addr == "[::1]") next
+      sub(/-/, ":", port); print port "/" proto
+    }' | sort -u
+}
+
+# covered PORT[:PORT]/PROTO: czy cały zakres mieści się w którejś regule?
+covered() {
+  local first last proto=${1#*/} range=${1%/*} rule
+  first="${range%%:*}" last="${range#*:}"
+  if [[ $WEB -eq 1 && "$proto" == "tcp" && "$first" == "$last" && ( "$first" == 80 || "$first" == 443 ) ]]; then return 0; fi
+  for rule in ${ALLOW[@]+"${ALLOW[@]}"}; do
+    parse_rule "$rule"
+    if [[ "$RULE_PROTO" == "$proto" ]] && (( first >= ${RULE_PORT%%:*} && last <= ${RULE_PORT#*:} )); then return 0; fi
+  done
+  return 1
+}
+
+# Działająca usługa nie może zniknąć z sieci tylko dlatego, że ktoś o niej zapomniał.
+require_published_listed() {
+  local port missing=""
+  while IFS= read -r port; do
+    if [[ -n "$port" ]] && ! covered "$port"; then missing+=" --allow ${port%/tcp}"; fi
+  done < <(published_ports)
+  [[ -n "$missing" ]] || return 0
+  if [[ $BLOCK_PUBLISHED -eq 1 ]]; then
+    log "Blokuję porty Dockera spoza listy:${missing// --allow/}"
+    return 0
+  fi
+  die "Te porty kontenerów są dziś dostępne z internetu, a reguły by je zablokowały. Dopisz:$missing (możesz ograniczyć je przez @CIDR) albo dodaj --block-published. Nic nie zmieniono."
+}
+
 strip_block() {
   awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1"
 }
@@ -78,8 +136,8 @@ strip_block() {
 # Porty publikowane przez Dockera omijają zwykłe reguły ufw. Ruch z internetu do
 # kontenerów filtruje łańcuch DOCKER-USER; ctorigdstport to port sprzed przekierowania.
 render_block() {
-  local family=$1 rule from
-  local match="-A DOCKER-USER -p tcp -m conntrack --ctstate NEW --ctorigdstport"
+  local family=$1 rule
+  local match="-A DOCKER-USER -p %s -m conntrack --ctstate NEW --ctorigdstport %s%s -j RETURN\n"
   cat <<EOT
 $BEGIN_MARK
 *filter
@@ -87,14 +145,17 @@ $BEGIN_MARK
 -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A DOCKER-USER ! -i $INTERFACE -j RETURN
 EOT
-  if [[ $WEB -eq 1 ]]; then printf '%s 80 -j RETURN\n%s 443 -j RETURN\n' "$match" "$match"; fi
+  if [[ $WEB -eq 1 ]]; then
+    # shellcheck disable=SC2059
+    printf -- "$match" tcp 80 "" tcp 443 ""
+  fi
   for rule in ${ALLOW[@]+"${ALLOW[@]}"}; do
-    from=""
-    if [[ "$rule" == *@* ]]; then
-      from="${rule#*@}"
-      if [[ "$from" == *:* ]]; then [[ "$family" == 6 ]] || continue; else [[ "$family" == 4 ]] || continue; fi
+    parse_rule "$rule"
+    if [[ -n "$RULE_FROM" ]]; then
+      if [[ "$RULE_FROM" == *:* ]]; then [[ "$family" == 6 ]] || continue; else [[ "$family" == 4 ]] || continue; fi
     fi
-    printf '%s %s%s -j RETURN\n' "$match" "${rule%%@*}" "${from:+ -s $from}"
+    # shellcheck disable=SC2059
+    printf -- "$match" "$RULE_PROTO" "$RULE_PORT" "${RULE_FROM:+ -s $RULE_FROM}"
   done
   printf -- '-A DOCKER-USER -j DROP\nCOMMIT\n%s\n' "$END_MARK"
 }
@@ -137,7 +198,7 @@ remove_old_rules() {
 }
 
 add_rules() {
-  local port rule
+  local rule
   ufw default deny incoming >/dev/null
   ufw default allow outgoing >/dev/null
   if [[ $WEB -eq 1 ]]; then
@@ -145,13 +206,18 @@ add_rules() {
     ufw allow 443/tcp comment "$COMMENT" >/dev/null
   fi
   for rule in ${ALLOW[@]+"${ALLOW[@]}"}; do
-    port="${rule%%@*}"
-    if [[ "$rule" == *@* ]]; then
-      ufw allow from "${rule#*@}" to any port "$port" proto tcp comment "$COMMENT" >/dev/null
+    parse_rule "$rule"
+    if [[ -n "$RULE_FROM" ]]; then
+      ufw allow from "$RULE_FROM" to any port "$RULE_PORT" proto "$RULE_PROTO" comment "$COMMENT" >/dev/null
     else
-      ufw allow "$port/tcp" comment "$COMMENT" >/dev/null
+      ufw allow "$RULE_PORT/$RULE_PROTO" comment "$COMMENT" >/dev/null
     fi
   done
+}
+
+# Istniejąca reguła SSH zostaje: "ufw allow" zamieniłoby ostrzejsze "limit" na "allow".
+ssh_already_open() {
+  ufw show added | grep -Eq "^ufw (allow|limit) ($1(/tcp)?|OpenSSH)( |\$)"
 }
 
 main() {
@@ -162,12 +228,17 @@ main() {
   [[ -f "$UFW_DIR/after.rules" && -f "$UFW_DIR/after6.rules" ]] || die "Brak plików after.rules w $UFW_DIR."
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
-  if [[ $REMOVE -eq 0 ]]; then detect_defaults; fi
+  if [[ $REMOVE -eq 0 ]]; then
+    detect_defaults
+    require_published_listed
+  fi
 
   update_files
   if [[ $REMOVE -eq 0 ]]; then
     # SSH ma osobny komentarz, dlatego --remove nigdy go nie zamyka.
-    for port in $SSH_PORTS; do ufw allow "$port/tcp" comment "ssh" >/dev/null; done
+    for port in $SSH_PORTS; do
+      ssh_already_open "$port" || ufw allow "$port/tcp" comment "ssh" >/dev/null
+    done
   fi
   remove_old_rules
   if [[ $REMOVE -eq 0 ]]; then add_rules; fi

@@ -112,6 +112,12 @@ fi
 : "${CERT_ALERT_DAYS:=10}"
 export NOTIFY_FILE
 
+# Osobny tunel Cloudflare tylko do panelu (opcja --panel-tunnel).
+: "${PANEL_CONF_DIR:=/etc/docker-panel}"
+: "${PANEL_UNIT:=docker-panel}"
+: "${PANEL_TUNNEL_DIR:=/opt/dks-panel-tunnel}"
+readonly PANEL_TUNNEL_NAME="dks-panel-tunnel"
+
 # Prywatny rejestr obrazów (opcja --registry).
 : "${REGISTRY_IMAGE:=registry:3}"
 : "${HTPASSWD_IMAGE:=httpd:2-alpine}"
@@ -156,6 +162,8 @@ LINK_PAIR="" LINK_A="" LINK_B=""
 GROUP="" NETWORK="" SUBNET="" TLS="" CLOUDFLARE="" ALIAS_SCOPE_ARG="" ALIAS_USER="${SUDO_USER:-}"
 ASSUME_YES=0 KEEP_DATA=0 NO_ALIAS=0 PORCELAIN=0 REGISTRY=0 AUTO_VOLUMES=0 BACKUP_FIRST=0 LIVE=0
 PINNED="" PREVIOUS_IMAGE="" RESTORE_ID="" RESTORED_NEW=0 BACKUP_STOPPED="" TUNNEL_SWITCH="" DOCKER_USER=""
+PANEL_DOMAIN="" ACCESS_TEAM="" ACCESS_AUD=""
+ACCESS_EMAILS=()
 MEMORY="" CPUS=""
 
 WORK_DIR="" STAGE_DIR="" BACKUP_FILE=""
@@ -212,6 +220,7 @@ Użycie:
   docker-service --network-remove GRUPA
   docker-service --registry DOMENA       prywatny rejestr obrazów z hasłem i HTTPS
   docker-service --registry-gc           zwolnienie miejsca po usuniętych obrazach
+  docker-service --setup-haproxy-certs   podepnij certyfikaty dks w HAProxy przed nginx
   docker-service --renew-certs           odnowienie certyfikatów (robi to timer)
 
 Kopie i aktualizacje:
@@ -235,6 +244,11 @@ Cloudflare (tokeny ze standardowego wejścia, puste usuwa):
   docker-service --cloudflare-token      zapisz token API po sprawdzeniu
   docker-service --tunnel-token          zapisz token tunelu
   docker-service --tunnel on|off         włącz lub wyłącz tunel
+
+Panel przez tunel Cloudflare (token tunelu ze standardowego wejścia):
+  docker-service --panel-tunnel DOMENA --access-team ZESPOL --access-aud AUD
+                 --access-email ADRES [--access-email ...]
+  docker-service --panel-tunnel off      zostaje samo wejście przez SSH
 
 Bez wymaganych opcji skrypt pyta o nie w terminalu.
 
@@ -475,7 +489,7 @@ parse_args() {
       --cloudflare) CLOUDFLARE=1; shift; continue ;;
       --no-cloudflare) CLOUDFLARE=0; shift; continue ;;
       --porcelain) PORCELAIN=1; shift; continue ;;
-      --list|--ports|--networks|--links|--check|--notify-config|--notify-test|--docker-users|--backups|--backup-all|--cloudflare-token|--tunnel-token|--renew-certs|--registry-gc) ACTION="${opt#--}"; shift; continue ;;
+      --list|--ports|--networks|--links|--setup-haproxy-certs|--check|--notify-config|--notify-test|--docker-users|--backups|--backup-all|--cloudflare-token|--tunnel-token|--renew-certs|--registry-gc) ACTION="${opt#--}"; shift; continue ;;
     esac
     [[ $# -ge 2 ]] || die "Nieznana opcja lub brak wartości: $opt (zobacz --help)"
     case "$opt" in
@@ -504,6 +518,10 @@ parse_args() {
       --registry) ACTION="registry" FQDN="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ;;
       --from) RESTORE_ID=$2 ;;
       --docker-user-add|--docker-user-remove) ACTION="${opt#--}"; DOCKER_USER=$2 ;;
+      --panel-tunnel) ACTION="panel-tunnel" PANEL_DOMAIN="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ;;
+      --access-team) ACCESS_TEAM="${2%.cloudflareaccess.com}" ;;
+      --access-aud) ACCESS_AUD=$2 ;;
+      --access-email) ACCESS_EMAILS+=("$2") ;;
       --tunnel) ACTION="tunnel" TUNNEL_SWITCH=$2 ;;
       --link|--unlink) ACTION="${opt#--}"; LINK_PAIR=$2 ;;
       --network-create|--network-remove) ACTION="${opt#--}"; GROUP=$2 ;;
@@ -1647,8 +1665,47 @@ require_upstream_certs() {
   ! tls_in_nginx || return 0
   mkdir -p "$HAPROXY_CERT_DIR"
   chmod 700 "$HAPROXY_CERT_DIR"
-  grep -Eq "^[[:space:]]*bind[[:space:]].*[[:space:]]crt[[:space:]]+${HAPROXY_CERT_DIR%/}/?([[:space:]]|\$)" "$HAPROXY_CFG" 2>/dev/null \
-    || die "Dopisz raz 'crt ${HAPROXY_CERT_DIR%/}/' do linii bind z portem 443 w $HAPROXY_CFG, sprawdź: haproxy -c -f $HAPROXY_CFG, i przeładuj HAProxy."
+  upstream_certs_linked \
+    || die "HAProxy przed nginx nie czyta jeszcze certyfikatów dks. Podepnij je raz: docker-service --setup-haproxy-certs"
+}
+
+upstream_certs_linked() {
+  grep -Eq "^[[:space:]]*bind[[:space:]].*[[:space:]]crt[[:space:]]+${HAPROXY_CERT_DIR%/}/?([[:space:]]|\$)" "$HAPROXY_CFG" 2>/dev/null
+}
+
+# Dopisuje katalog certyfikatów do linii bind z portem 443. Pierwszy certyfikat na liście
+# jest domyślny, dlatego nasz katalog trafia dopiero za niego.
+cmd_setup_haproxy_certs() {
+  local backup
+  [[ "$PROXY" == "nginx" ]] && ! tls_in_nginx \
+    || die "To polecenie jest dla nginx stojącego za HAProxy (PROXY=nginx i NGINX_HTTPS_LISTEN bez ssl)."
+  [[ -f "$HAPROXY_CFG" ]] || die "Brak $HAPROXY_CFG."
+  if upstream_certs_linked; then log "HAProxy czyta już certyfikaty dks."; return 0; fi
+  "$HAPROXY_BIN" -c -f "$HAPROXY_CFG" >&2 || die "Obecna konfiguracja HAProxy zawiera błędy. Nic nie zmieniono."
+  mkdir -p "$HAPROXY_CERT_DIR" "$BACKUP_DIR"
+  chmod 700 "$HAPROXY_CERT_DIR" "$BACKUP_DIR"
+
+  awk -v dir="${HAPROXY_CERT_DIR%/}/" '
+    !done && $1 == "bind" && $2 ~ /:443(,|$)/ && match($0, /[ \t]crt[ \t]+[^ \t]+/) {
+      end = RSTART + RLENGTH
+      $0 = substr($0, 1, end - 1) " crt " dir substr($0, end)
+      done = 1
+    }
+    { print }
+    END { exit !done }' "$HAPROXY_CFG" >"$WORK_DIR/haproxy.cfg" \
+    || die "Nie znalazłem w $HAPROXY_CFG linii bind z portem 443 i certyfikatem. Nic nie zmieniono."
+  "$HAPROXY_BIN" -c -f "$WORK_DIR/haproxy.cfg" >&2 || die "HAProxy odrzucił zmianę. Nic nie zmieniono."
+
+  backup="$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)-$$-haproxy-certs"
+  mkdir "$backup"
+  cp -p "$HAPROXY_CFG" "$backup/haproxy.cfg"
+  cat "$WORK_DIR/haproxy.cfg" >"$HAPROXY_CFG"
+  if ! systemctl reload "$HAPROXY_UNIT"; then
+    cat "$backup/haproxy.cfg" >"$HAPROXY_CFG"
+    systemctl reload "$HAPROXY_UNIT" || err "HAProxy nie działa. Sprawdź: journalctl -u $HAPROXY_UNIT"
+    die "HAProxy nie przeładował się. Poprzednia konfiguracja została przywrócona."
+  fi
+  log "HAProxy czyta certyfikaty z $HAPROXY_CERT_DIR. Kopia poprzedniej konfiguracji: $backup"
 }
 
 # Nowy certyfikat wczytuje HAProxy przed nginx; przeładowanie nie zrywa połączeń.
@@ -1790,6 +1847,136 @@ cmd_tunnel() {
       [[ $code -eq 0 ]] || exit "$EXIT_NO_DNS" ;;
     *) die "Użycie: --tunnel on|off" ;;
   esac
+}
+
+# ============================================================================
+# TUNEL DO PANELU
+# ============================================================================
+panel_setting() { [[ ! -f "$PANEL_CONF_DIR/panel.env" ]] || meta_get "$PANEL_CONF_DIR/panel.env" "$1"; }
+
+# Zastępuje ustawienia tunelu w panel.env; pozostałe wiersze zostają.
+write_panel_env() {
+  { [[ ! -f "$PANEL_CONF_DIR/panel.env" ]] \
+      || grep -Ev '^(PANEL_DOMAIN|ACCESS_TEAM|ACCESS_AUD|ACCESS_EMAILS)=' "$PANEL_CONF_DIR/panel.env" || true
+    if [[ -n "${1:-}" ]]; then
+      printf 'PANEL_DOMAIN=%s\nACCESS_TEAM=%s\nACCESS_AUD=%s\nACCESS_EMAILS=%s\n' \
+        "$PANEL_DOMAIN" "$ACCESS_TEAM" "$ACCESS_AUD" "$1"
+    fi
+  } >"$WORK_DIR/panel.env"
+  write_file "$PANEL_CONF_DIR/panel.env" 600 <"$WORK_DIR/panel.env"
+}
+
+panel_port() { local port; port="$(panel_setting PANEL_PORT)"; printf '%s' "${port:-9180}"; }
+
+# panel_status [DOMENA] -> kod odpowiedzi panelu na żądanie bez tokenu Access
+panel_status() {
+  python3 -I - "$(panel_port)" "${1:-127.0.0.1}" <<'EOF'
+import http.client, sys, time
+for _ in range(20):
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=5)
+        connection.request("GET", "/", headers={"Host": sys.argv[2]})
+        print(connection.getresponse().status)
+        break
+    except OSError:
+        time.sleep(0.5)
+else:
+    print("brak")
+EOF
+}
+
+panel_cloudflare() {
+  cloudflare_token_set || return 0
+  CLOUDFLARE_API_TOKEN="$(cloudflare_token)" TUNNEL_TOKEN="$(meta_get "$PANEL_TUNNEL_DIR/.env" TUNNEL_TOKEN)" \
+    CLOUDFLARE_TUNNEL_SERVICE="http://127.0.0.1:$(panel_port)" python3 -I "$CLOUDFLARE_HELPER" "$1" "$2" >&2
+}
+
+panel_tunnel_compose() {
+  # Sieć hosta, bo panel słucha tylko na 127.0.0.1. cloudflared nie otwiera żadnego portu na zewnątrz.
+  cat <<EOF
+$MANAGED_HEADER
+name: $PANEL_TUNNEL_NAME
+
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: $PANEL_TUNNEL_NAME
+    restart: unless-stopped
+    network_mode: host
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: \${TUNNEL_TOKEN:?}
+EOF
+}
+
+panel_tunnel_down() {
+  if [[ -f "$PANEL_TUNNEL_DIR/compose.yaml" ]]; then
+    (cd "$PANEL_TUNNEL_DIR" && docker compose down >&2) || return 1
+  fi
+}
+
+panel_tunnel_off() {
+  local domain
+  domain="$(panel_setting PANEL_DOMAIN)"
+  [[ -n "$domain" || -d "$PANEL_TUNNEL_DIR" ]] || { log "Tunel do panelu nie jest ustawiony."; return 0; }
+  # Najpierw znika tunel, a dopiero potem ustawienia, które go pilnują.
+  panel_tunnel_down || die "Nie udało się zatrzymać tunelu do panelu. Nic więcej nie zmieniono."
+  if [[ -n "$domain" && -f "$PANEL_TUNNEL_DIR/.env" ]]; then
+    panel_cloudflare remove "$domain" || warn "Usuń ręcznie w Cloudflare wpisy domeny $domain."
+  fi
+  rm -rf "${PANEL_TUNNEL_DIR:?}"
+  write_panel_env ""
+  systemctl restart "$PANEL_UNIT" || die "Panel nie wstał. Sprawdź: journalctl -u $PANEL_UNIT"
+  log "Tunel do panelu usunięty. Zostaje wejście przez SSH. Aplikację Access usuń w Cloudflare."
+}
+
+cmd_panel_tunnel() {
+  local token emails email status code=0
+  [[ -d "$PANEL_CONF_DIR" ]] || die "Panel nie jest zainstalowany (install.sh)."
+  if [[ "$PANEL_DOMAIN" == "off" ]]; then panel_tunnel_off; return 0; fi
+
+  valid_fqdn "$PANEL_DOMAIN" || die "Nieprawidłowa domena panelu: '$PANEL_DOMAIN'"
+  [[ "$ACCESS_TEAM" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "Podaj --access-team: nazwę przed .cloudflareaccess.com"
+  [[ "$ACCESS_AUD" =~ ^[0-9a-f]{64}$ ]] || die "Podaj --access-aud: 64 znaki z ustawień aplikacji Access."
+  [[ ${#ACCESS_EMAILS[@]} -gt 0 ]] || die "Podaj co najmniej jeden --access-email. Bez listy nikt by nie wszedł."
+  for email in "${ACCESS_EMAILS[@]}"; do
+    [[ "$email" =~ ^[^@[:space:],]+@[^@[:space:],]+\.[^@[:space:],]+$ ]] || die "Nieprawidłowy adres e-mail: '$email'"
+  done
+  emails="$(IFS=,; printf '%s' "${ACCESS_EMAILS[*]}")"
+  check_cloudflare_token
+  command -v python3 >/dev/null 2>&1 || die "Brak python3."
+
+  if [[ -t 0 ]]; then
+    read -r -s -p "Token tunelu (nie pojawi się na ekranie, Enter zostawia zapisany): " token || die "Przerwano."
+    printf '\n' >&2
+  else
+    token="$(read_token)"
+  fi
+  if [[ -z "$token" && -f "$PANEL_TUNNEL_DIR/.env" ]]; then token="$(meta_get "$PANEL_TUNNEL_DIR/.env" TUNNEL_TOKEN)"; fi
+  TUNNEL_TOKEN="$token" CLOUDFLARE_API_TOKEN=x python3 -I "$CLOUDFLARE_HELPER" tunnel-check >&2 \
+    || die "To nie jest token tunelu Cloudflare. Nic nie zmieniono."
+
+  # Tunel rusza dopiero, gdy panel udowodni, że bez Cloudflare Access odmawia.
+  panel_tunnel_down || die "Nie udało się zatrzymać poprzedniego tunelu."
+  write_panel_env "$emails"
+  systemctl restart "$PANEL_UNIT" || die "Panel nie wstał. Tunel nie został włączony."
+  status="$(panel_status "$PANEL_DOMAIN")"
+  [[ "$status" == "403" ]] \
+    || die "Panel nie odrzucił wejścia bez Cloudflare Access (odpowiedź: $status). Tunel nie został włączony."
+
+  mkdir -p "$PANEL_TUNNEL_DIR"
+  chmod 700 "$PANEL_TUNNEL_DIR"
+  panel_tunnel_compose | write_file "$PANEL_TUNNEL_DIR/compose.yaml" 644
+  printf 'TUNNEL_TOKEN=%s\n' "$token" | write_file "$PANEL_TUNNEL_DIR/.env" 600
+  (cd "$PANEL_TUNNEL_DIR" && docker compose up -d >&2) || die "Nie udało się uruchomić tunelu."
+  check_running "$PANEL_TUNNEL_NAME" || exit "$EXIT_NOT_RUNNING"
+  if cloudflare_token_set; then
+    panel_cloudflare ensure "$PANEL_DOMAIN" || code=$?
+  else
+    log "W Cloudflare ustaw trasę tunelu: $PANEL_DOMAIN -> http://127.0.0.1:$(panel_port)"
+  fi
+  log "Panel: https://$PANEL_DOMAIN (tylko: $emails). Awaryjnie nadal przez tunel SSH."
+  [[ $code -eq 0 ]] || { warn "Tunel działa, ale trasę lub DNS ustaw ręcznie w Cloudflare."; exit "$EXIT_NO_DNS"; }
 }
 
 # ============================================================================
@@ -2505,6 +2692,13 @@ find_problems() {
 
   if [[ "$PROXY" == "nginx" ]]; then
     state=running
+    if ! tls_in_nginx; then
+      systemctl is-active --quiet "$HAPROXY_UNIT" || state=zatrzymany
+      # Aktualizacja BigBlueButton potrafi nadpisać haproxy.cfg.
+      if compgen -G "$HAPROXY_CERT_DIR/*.pem" >/dev/null && ! upstream_certs_linked; then
+        printf 'upstream-certs\tHAProxy przestał czytać certyfikaty dks, więc strony pokazują ostrzeżenie. Napraw: docker-service --setup-haproxy-certs\n'
+      fi
+    fi
     systemctl is-active --quiet "$NGINX_UNIT" || printf 'nginx\tnginx nie działa, więc żadna strona nie jest dostępna.\n'
   elif [[ "$HAPROXY_RUNTIME" == "container" ]]; then
     state="$(docker container inspect -f '{{.State.Status}}' "$HAPROXY_CONTAINER" 2>/dev/null || echo brak)"
@@ -2517,6 +2711,9 @@ find_problems() {
     printf 'tunnel\tTunel Cloudflare nie działa.\n'
   fi
 
+  if [[ -f "$PANEL_TUNNEL_DIR/compose.yaml" && "$(docker container inspect -f '{{.State.Status}}' "$PANEL_TUNNEL_NAME" 2>/dev/null)" != "running" ]]; then
+    printf 'panel-tunnel\tTunel do panelu nie działa. Panel jest dostępny tylko przez SSH.\n'
+  fi
   if [[ -n "$HAPROXY_CERT_DIR" ]] && command -v openssl >/dev/null 2>&1; then
     for pem in "$HAPROXY_CERT_DIR"/*.pem; do
       openssl x509 -noout -in "$pem" >/dev/null 2>&1 || continue
@@ -2794,6 +2991,7 @@ main() {
     cloudflare-token) cmd_cloudflare_token ;;
     tunnel-token) cmd_tunnel_token ;;
     tunnel) cmd_tunnel ;;
+    panel-tunnel) cmd_panel_tunnel ;;
     docker-user-add) cmd_docker_user_add ;;
     docker-user-remove) cmd_docker_user_remove ;;
     check) cmd_check ;;
@@ -2804,6 +3002,7 @@ main() {
     network-create) cmd_network_create ;;
     network-remove) cmd_network_remove ;;
     renew-certs) cmd_renew_certs ;;
+    setup-haproxy-certs) cmd_setup_haproxy_certs ;;
     registry) cmd_registry ;;
     registry-gc) cmd_registry_gc ;;
   esac
