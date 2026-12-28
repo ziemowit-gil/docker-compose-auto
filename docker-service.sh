@@ -93,10 +93,13 @@ fi
 # Opcjonalny token API Cloudflare (plik roota, tryb 600). Gdy istnieje, usługi z --cloudflare
 # dostają rekord DNS lub trasę tunelu, a certbot potwierdza domeny przez DNS.
 : "${CLOUDFLARE_TOKEN_FILE:=/etc/docker-service-cloudflare.token}"
+# Kolejne konta Cloudflare: <nazwa>.token i <nazwa>.domains (lista domen dla panelu).
+: "${CLOUDFLARE_ACCOUNTS_DIR:=/etc/docker-service-cloudflare.d}"
 : "${CLOUDFLARE_ORIGIN_IP:=}"
 : "${CLOUDFLARE_HELPER:=/usr/local/lib/docker-service/cloudflare.py}"
 : "${CERTBOT_CLOUDFLARE_IMAGE:=certbot/dns-cloudflare:latest}"
 : "${CERTBOT_CLOUDFLARE_INI:=/var/lib/docker-service/cloudflare.ini}"
+: "${CERTBOT_CLOUDFLARE_DIR:=/var/lib/docker-service/cloudflare}"
 
 # Kopie danych usług. Zawierają też zmienne z hasłami, więc katalog czyta tylko root.
 : "${SERVICE_BACKUP_DIR:=/var/backups/docker-service-data}"
@@ -140,6 +143,8 @@ readonly MANAGED_HEADER="# Zarządzane przez docker-service. Nie edytuj ręcznie
 readonly HOSTS_BEGIN="# BEGIN docker-service hosts"
 readonly HOSTS_END="# END docker-service hosts"
 readonly META_NAME=".service.conf"
+# Konto z CLOUDFLARE_TOKEN_FILE, używane, gdy nie podano nazwy.
+readonly CF_DEFAULT="domyslne"
 readonly STOPPED_NAME=".stopped"
 readonly COMMON_NAME="00-docker-common"
 readonly EXIT_NOT_RUNNING=3
@@ -171,7 +176,7 @@ IS_NEW=1
 ROLLBACK_ARMED=0
 CREATED_DIRS=()
 EXCLUDE_NAME=""
-PREV_EXT_PORT="" PREV_GROUP="" PREV_FQDN="" PREV_CLOUDFLARE="" PREV_MODE="" PREV_IMAGE=""
+PREV_EXT_PORT="" PREV_GROUP="" PREV_FQDN="" PREV_CLOUDFLARE="" PREV_CF_ACCOUNT="" CF_ACCOUNT="" CF_EMAIL="" PREV_MODE="" PREV_IMAGE=""
 CREATED_NETWORK=""
 
 # ============================================================================
@@ -241,7 +246,9 @@ Dostęp do Dockera na serwerze (daje uprawnienia roota):
   docker-service --docker-user-add KONTO | --docker-user-remove KONTO
 
 Cloudflare (tokeny ze standardowego wejścia, puste usuwa):
-  docker-service --cloudflare-token      zapisz token API po sprawdzeniu
+  docker-service --cloudflare-token [--cf-account KONTO]   zapisz token API po sprawdzeniu
+                 globalny klucz API wymaga --cf-email ADRES i potwierdzenia (--yes)
+  docker-service --cloudflare-accounts   konta i ich domeny
   docker-service --tunnel-token          zapisz token tunelu
   docker-service --tunnel on|off         włącz lub wyłącz tunel
 
@@ -281,6 +288,7 @@ HTTPS i Cloudflare (tryb subdomain):
       --tls                   certyfikat Let's Encrypt dla domeny
       --cloudflare            prawdziwe IP klienta przy ruchu przez Cloudflare
       --no-cloudflare
+      --cf-account KONTO      konto Cloudflare tej usługi (domyślnie auto: dobrane po domenie)
 
 Alias:
       --alias NAZWA           inna nazwa aliasu niż nazwa usługi
@@ -489,7 +497,7 @@ parse_args() {
       --cloudflare) CLOUDFLARE=1; shift; continue ;;
       --no-cloudflare) CLOUDFLARE=0; shift; continue ;;
       --porcelain) PORCELAIN=1; shift; continue ;;
-      --list|--ports|--networks|--links|--setup-haproxy-certs|--check|--notify-config|--notify-test|--docker-users|--backups|--backup-all|--cloudflare-token|--tunnel-token|--renew-certs|--registry-gc) ACTION="${opt#--}"; shift; continue ;;
+      --list|--ports|--networks|--links|--setup-haproxy-certs|--check|--notify-config|--notify-test|--docker-users|--backups|--backup-all|--cloudflare-accounts|--cloudflare-token|--tunnel-token|--renew-certs|--registry-gc) ACTION="${opt#--}"; shift; continue ;;
     esac
     [[ $# -ge 2 ]] || die "Nieznana opcja lub brak wartości: $opt (zobacz --help)"
     case "$opt" in
@@ -518,6 +526,8 @@ parse_args() {
       --registry) ACTION="registry" FQDN="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ;;
       --from) RESTORE_ID=$2 ;;
       --docker-user-add|--docker-user-remove) ACTION="${opt#--}"; DOCKER_USER=$2 ;;
+      --cf-account) CF_ACCOUNT=$2 ;;
+      --cf-email) CF_EMAIL=$2 ;;
       --panel-tunnel) ACTION="panel-tunnel" PANEL_DOMAIN="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ;;
       --access-team) ACCESS_TEAM="${2%.cloudflareaccess.com}" ;;
       --access-aud) ACCESS_AUD=$2 ;;
@@ -651,6 +661,7 @@ collect_params() {
   if [[ "$MEMORY" == "0" ]]; then MEMORY=""; fi
   if [[ "$CPUS" == "0" ]]; then CPUS=""; fi
   TLS="${TLS:-0}" CLOUDFLARE="${CLOUDFLARE:-0}"
+  if [[ "$CF_ACCOUNT" == "auto" ]]; then CF_ACCOUNT=""; fi
   RESTART="${RESTART:-unless-stopped}"
   SHELL_KIND="${SHELL_KIND:-auto}"
 }
@@ -714,6 +725,9 @@ load_existing() {
   done <"$meta"
   PREV_GROUP="$(meta_get "$meta" GROUP)"
   PREV_CLOUDFLARE="$(meta_get "$meta" CLOUDFLARE)"
+  PREV_CF_ACCOUNT="$(meta_get "$meta" CF_ACCOUNT)"
+  # Nowa domena może należeć do innego konta, więc wtedy dobieramy je od nowa.
+  if [[ -z "$CF_ACCOUNT" && "$FQDN" == "$(meta_get "$meta" FQDN)" ]]; then CF_ACCOUNT="$PREV_CF_ACCOUNT"; fi
   if [[ -z "$GROUP" && -z "$NETWORK" ]]; then
     GROUP="$PREV_GROUP"
     NETWORK="$(meta_get "$meta" NETWORK)"
@@ -756,7 +770,7 @@ write_meta() {
     printf 'ALIAS_SCOPE=%s\nALIAS_USER=%s\n' "$ALIAS_SCOPE" "$ALIAS_USER"
     printf 'MEMORY=%s\nCPUS=%s\n' "$MEMORY" "$CPUS"
     printf 'PINNED=%s\nPREVIOUS_IMAGE=%s\n' "$PINNED" "$PREVIOUS_IMAGE"
-    printf 'GROUP=%s\nNETWORK=%s\nTLS=%s\nCLOUDFLARE=%s\n' "$GROUP" "$NETWORK" "$TLS" "$CLOUDFLARE"
+    printf 'GROUP=%s\nNETWORK=%s\nTLS=%s\nCLOUDFLARE=%s\nCF_ACCOUNT=%s\n' "$GROUP" "$NETWORK" "$TLS" "$CLOUDFLARE" "$CF_ACCOUNT"
     for vol in ${VOLUMES[@]+"${VOLUMES[@]}"}; do printf 'VOLUME=%s\n' "$vol"; done
     for link in ${LINKS[@]+"${LINKS[@]}"}; do printf 'LINK=%s\n' "$link"; done
   } | write_file "$(meta_file "$NAME")" 644
@@ -924,7 +938,7 @@ network_info() {
 # Trasa hosta (np. VPN) pokrywająca się z podsiecią odcięłaby jedno z nich.
 subnet_routed() {
   command -v ip >/dev/null 2>&1 || return 1
-  { ip -4 route show root "$1"; ip -4 route show match "$1"; } 2>/dev/null | grep -Evq '^(default|$)'
+  { ip -4 route show root "$1"; ip -4 route show match "$1"; } 2>/dev/null | grep -Ev '^(default|$)' >/dev/null
 }
 
 # create_group_network GRUPA PODSIEĆ ZACHOWAJ(0|1)
@@ -1190,7 +1204,7 @@ haproxy_preflight() {
   chmod 700 "$BACKUP_DIR"
   if [[ "$HAPROXY_RUNTIME" == "container" ]]; then
     docker container inspect -f '{{json .Config.Cmd}} {{json .Args}}' "$HAPROXY_CONTAINER" 2>/dev/null \
-      | grep -Fq -- "$HAPROXY_CONTAINER_CONFD" \
+      | grep -F -- "$HAPROXY_CONTAINER_CONFD" >/dev/null \
       || die "Kontener '$HAPROXY_CONTAINER' nie istnieje albo nie startuje z '-f $HAPROXY_CONTAINER_CONFD' (zobacz README)."
   else
     command -v "$HAPROXY_BIN" >/dev/null 2>&1 || die "Brak programu $HAPROXY_BIN."
@@ -1204,8 +1218,8 @@ haproxy_preflight() {
 
 # HAProxy nie ma dyrektywy include; conf.d trzeba przekazać drugim parametrem -f.
 confd_loaded() {
-  systemctl cat "$HAPROXY_UNIT" 2>/dev/null | grep -Ev '^[[:space:]]*#' | grep -Fq "$HAPROXY_CONFD" && return 0
-  grep -Ev '^[[:space:]]*#' "$HAPROXY_DEFAULTS_FILE" 2>/dev/null | grep -Fq "$HAPROXY_CONFD"
+  systemctl cat "$HAPROXY_UNIT" 2>/dev/null | grep -Ev '^[[:space:]]*#' | grep -F "$HAPROXY_CONFD" >/dev/null && return 0
+  grep -Ev '^[[:space:]]*#' "$HAPROXY_DEFAULTS_FILE" 2>/dev/null | grep -F "$HAPROXY_CONFD" >/dev/null
 }
 
 # render_host_rules acl|redirect|route
@@ -1732,15 +1746,61 @@ proxy_reload_certs() {
 # ============================================================================
 # API CLOUDFLARE (OPCJONALNE)
 # ============================================================================
-cloudflare_token_set() { [[ -s "$CLOUDFLARE_TOKEN_FILE" ]]; }
-cloudflare_token() { tr -d '[:space:]' <"$CLOUDFLARE_TOKEN_FILE"; }
+valid_cf_account() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,30}$ && "$1" != "auto" ]]; }
+
+cf_token_file() {
+  if [[ "$1" == "$CF_DEFAULT" ]]; then printf '%s' "$CLOUDFLARE_TOKEN_FILE"; else printf '%s/%s.token' "$CLOUDFLARE_ACCOUNTS_DIR" "$1"; fi
+}
+
+cf_account_exists() { [[ -s "$(cf_token_file "$1")" ]]; }
+
+cf_accounts() {
+  local file
+  if [[ -s "$CLOUDFLARE_TOKEN_FILE" ]]; then printf '%s\n' "$CF_DEFAULT"; fi
+  for file in "$CLOUDFLARE_ACCOUNTS_DIR"/*.token; do
+    if [[ -s "$file" ]]; then basename "$file" .token; fi
+  done
+}
+
+cloudflare_token_set() { [[ -n "$(cf_accounts)" ]]; }
+cloudflare_token() { tr -d '[:space:]' <"$(cf_token_file "$1")"; }
 
 check_cloudflare_token() {
+  local account file
   cloudflare_token_set || return 0
-  [[ -z "$(find "$CLOUDFLARE_TOKEN_FILE" -perm +077 2>/dev/null || find "$CLOUDFLARE_TOKEN_FILE" -perm /077)" ]] \
-    || die "Token Cloudflare mogą czytać inni użytkownicy. Popraw: chmod 600 $CLOUDFLARE_TOKEN_FILE"
+  while IFS= read -r account; do
+    file="$(cf_token_file "$account")"
+    [[ -z "$(find "$file" -perm +077 2>/dev/null || find "$file" -perm /077)" ]] \
+      || die "Token Cloudflare mogą czytać inni użytkownicy. Popraw: chmod 600 $file"
+  done < <(cf_accounts)
   command -v python3 >/dev/null 2>&1 || die "Obsługa API Cloudflare wymaga python3."
   [[ -f "$CLOUDFLARE_HELPER" ]] || die "Brak $CLOUDFLARE_HELPER. Uruchom ponownie install.sh."
+}
+
+# account_for DOMENA -> konto, które ma tę domenę; pusty wynik, gdy żadne
+account_for() {
+  local account
+  while IFS= read -r account; do
+    if cloudflare "$account" check "$1" 2>/dev/null </dev/null; then printf '%s' "$account"; return 0; fi
+  done < <(cf_accounts)
+}
+
+# Wybrane konto musi mieć domenę usługi. Bez wyboru dobieramy je po domenie.
+resolve_cf_account() {
+  local code=0
+  if [[ "$CLOUDFLARE" != "1" && "$TLS" != "1" ]] || ! cloudflare_token_set; then
+    [[ -z "$CF_ACCOUNT" ]] || cf_account_exists "$CF_ACCOUNT" || die "Nie ma konta Cloudflare '$CF_ACCOUNT'. Lista: docker-service --cloudflare-accounts"
+    return 0
+  fi
+  if [[ -z "$CF_ACCOUNT" ]]; then
+    CF_ACCOUNT="$(account_for "$FQDN")"
+    if [[ -n "$CF_ACCOUNT" ]]; then log "Konto Cloudflare dla $FQDN: $CF_ACCOUNT"; fi
+    return 0
+  fi
+  cf_account_exists "$CF_ACCOUNT" || die "Nie ma konta Cloudflare '$CF_ACCOUNT'. Lista: docker-service --cloudflare-accounts"
+  cloudflare "$CF_ACCOUNT" check "$FQDN" || code=$?
+  # Kod 2 to pewna odpowiedź „nie ma takiej domeny”; inny błąd może być chwilowy.
+  [[ $code -ne 2 ]] || die "Konto Cloudflare '$CF_ACCOUNT' nie ma domeny $FQDN. Wybierz inne albo --cf-account auto. Nic nie zmieniono."
 }
 
 # Token tunelu liczy się tylko wtedy, gdy tunel jest włączony w .env HAProxy.
@@ -1750,45 +1810,111 @@ tunnel_token() {
   if [[ "$(meta_get "$env_file" COMPOSE_PROFILES)" == *tunnel* ]]; then meta_get "$env_file" TUNNEL_TOKEN; fi
 }
 
-# Tokeny idą przez środowisko, nie przez argumenty widoczne w ps.
+# cloudflare KONTO polecenie domena. Tokeny idą przez środowisko, nie przez argumenty widoczne w ps.
 cloudflare() {
-  CLOUDFLARE_API_TOKEN="$(cloudflare_token)" TUNNEL_TOKEN="$(tunnel_token)" \
+  local account=$1
+  shift
+  CLOUDFLARE_API_TOKEN="$(cloudflare_token "$account")" TUNNEL_TOKEN="$(tunnel_token)" \
     CLOUDFLARE_ORIGIN_IP="$CLOUDFLARE_ORIGIN_IP" python3 -I "$CLOUDFLARE_HELPER" "$@" >&2
 }
 
-cloudflare_release() {
-  [[ -n "$1" ]] && cloudflare_token_set || return 0
-  cloudflare remove "$1" || warn "Nie udało się usunąć wpisów Cloudflare dla $1. Usuń je w panelu Cloudflare."
+# cloudflare_ensure DOMENA KONTO
+cloudflare_ensure() {
+  local account="${2:-$(account_for "$1")}"
+  if [[ -z "$account" ]]; then
+    err "Żadne zapisane konto Cloudflare nie ma domeny $1."
+    return 1
+  fi
+  cloudflare "$account" ensure "$1"
 }
 
-# Odświeża wpisy wszystkich usług z --cloudflare, np. po włączeniu tunelu.
+# cloudflare_release DOMENA KONTO
+cloudflare_release() {
+  local account=${2:-}
+  [[ -n "$1" ]] && cloudflare_token_set || return 0
+  if [[ -z "$account" ]]; then account="$(account_for "$1")"; fi
+  if [[ -z "$account" ]] || ! cf_account_exists "$account" || ! cloudflare "$account" remove "$1"; then
+    warn "Nie udało się usunąć wpisów Cloudflare dla $1. Usuń je w panelu Cloudflare."
+  fi
+}
+
+# cloudflare_sync_all [KONTO]: odświeża wpisy usług z --cloudflare, np. po włączeniu tunelu.
 cloudflare_sync_all() {
-  local meta domain failed=0
+  local meta domain account failed=0
   cloudflare_token_set || return 0
   for meta in "$BASE_DIR"/*/"$META_NAME"; do
     [[ -f "$meta" && "$(meta_get "$meta" CLOUDFLARE)" == "1" ]] || continue
-    domain="$(meta_get "$meta" FQDN)"
-    cloudflare ensure "$domain" || { warn "Nie ustawiono wpisów Cloudflare dla $domain."; failed=1; }
+    domain="$(meta_get "$meta" FQDN)" account="$(meta_get "$meta" CF_ACCOUNT)"
+    if [[ -n "${1:-}" ]]; then
+      if [[ -z "$account" ]]; then account="$(account_for "$domain")"; fi
+      [[ "$account" == "$1" ]] || continue
+    fi
+    cloudflare_ensure "$domain" "$account" \
+      || { warn "Nie ustawiono wpisów Cloudflare dla $domain."; failed=1; }
   done
   return "$failed"
 }
 
 read_token() { tr -d '[:space:]'; }
 
+cf_domains_file() { printf '%s/%s.domains' "$CLOUDFLARE_ACCOUNTS_DIR" "$1"; }
+
+cmd_cloudflare_accounts() {
+  local account
+  cf_accounts | while IFS= read -r account; do
+    printf '%-20s %s\n' "$account" "$(CLOUDFLARE_API_TOKEN="$(cloudflare_token "$account")" python3 -I "$CLOUDFLARE_HELPER" zones 2>&1 </dev/null)"
+  done
+}
+
+# Globalny klucz przyjmujemy dopiero po ostrzeżeniu i wyraźnej zgodzie.
+accept_global_key() {
+  local answer
+  warn "To globalny klucz API. Daje pełną władzę nad całym kontem Cloudflare: wszystkimi domenami, DNS, pocztą i płatnościami."
+  warn "Kto przejmie ten serwer, przejmie też konto. Bezpieczniejszy jest osobny token: My Profile, API Tokens, Create Token."
+  [[ "$CF_EMAIL" =~ ^[^@[:space:]:]+@[^@[:space:]:]+\.[^@[:space:]:]+$ ]] || die "Globalny klucz wymaga e-maila konta: --cf-email ADRES. Nic nie zapisano."
+  [[ $ASSUME_YES -eq 0 ]] || return 0
+  # Klucz zajął standardowe wejście, więc o zgodę pytamy wprost terminal.
+  if ! { : </dev/tty; } 2>/dev/null; then die "Potwierdź użycie globalnego klucza opcją --yes. Nic nie zapisano."; fi
+  read -r -p "Zapisać mimo to? Wpisz TAK: " answer </dev/tty || die "Przerwano."
+  [[ "$answer" == "TAK" ]] || die "Anulowano. Nic nie zapisano."
+}
+
+certbot_credentials() {
+  local secret
+  secret="$(cloudflare_token "$1")"
+  if [[ "$secret" == *:* ]]; then
+    printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s\n' "${secret%:*}" "${secret##*:}"
+  else
+    printf 'dns_cloudflare_api_token = %s\n' "$secret"
+  fi
+}
+
 cmd_cloudflare_token() {
-  local token
+  local token account="${CF_ACCOUNT:-$CF_DEFAULT}" user domains
+  valid_cf_account "$account" || die "Nazwa konta: małe litery, cyfry i -, najwyżej 31 znaków."
   token="$(read_token)"
   if [[ -z "$token" ]]; then
-    rm -f "$CLOUDFLARE_TOKEN_FILE" "$CERTBOT_CLOUDFLARE_INI"
-    log "Usunięto token API. Istniejące rekordy DNS zostały bez zmian."
+    user="$(other_service_with CF_ACCOUNT "$account")"
+    [[ -z "$user" ]] || die "Konta '$account' używa usługa '$user'. Najpierw zmień jej konto albo wyłącz Cloudflare."
+    rm -f "$(cf_token_file "$account")" "$(cf_domains_file "$account")" "$CERTBOT_CLOUDFLARE_DIR/$account.ini"
+    if [[ "$account" == "$CF_DEFAULT" ]]; then rm -f "$CERTBOT_CLOUDFLARE_INI"; fi
+    log "Usunięto konto Cloudflare '$account'. Istniejące rekordy DNS zostały bez zmian."
     return 0
   fi
-  [[ "$token" =~ ^[A-Za-z0-9_-]{20,200}$ ]] || die "To nie wygląda na token API Cloudflare."
+  if [[ "$token" =~ ^[0-9a-f]{37}$ ]]; then
+    accept_global_key
+    token="$CF_EMAIL:$token"
+  else
+    [[ "$token" =~ ^[A-Za-z0-9_-]{20,200}$ ]] || die "To nie wygląda na token ani klucz API Cloudflare."
+  fi
   # Sprawdzamy nowy token, zanim zastąpi działający.
-  CLOUDFLARE_API_TOKEN="$token" python3 -I "$CLOUDFLARE_HELPER" zones >&2 || die "Token nie został zapisany."
-  printf '%s\n' "$token" | write_file "$CLOUDFLARE_TOKEN_FILE" 600
-  log "Token API zapisany."
-  cloudflare_sync_all || exit "$EXIT_NO_DNS"
+  domains="$(CLOUDFLARE_API_TOKEN="$token" python3 -I "$CLOUDFLARE_HELPER" zones)" || die "Token nie został zapisany."
+  mkdir -p "$CLOUDFLARE_ACCOUNTS_DIR"
+  chmod 700 "$CLOUDFLARE_ACCOUNTS_DIR"
+  printf '%s\n' "$token" | write_file "$(cf_token_file "$account")" 600
+  printf '%s\n' "${domains#Domeny: }" | write_file "$(cf_domains_file "$account")" 600
+  log "Token konta Cloudflare '$account' zapisany. $domains"
+  cloudflare_sync_all "$account" || exit "$EXIT_NO_DNS"
 }
 
 # set_haproxy_env KLUCZ WARTOŚĆ: zmienia .env HAProxy, a pusta wartość usuwa wpis.
@@ -1886,8 +2012,11 @@ EOF
 }
 
 panel_cloudflare() {
+  local account
   cloudflare_token_set || return 0
-  CLOUDFLARE_API_TOKEN="$(cloudflare_token)" TUNNEL_TOKEN="$(meta_get "$PANEL_TUNNEL_DIR/.env" TUNNEL_TOKEN)" \
+  account="$(account_for "$2")"
+  [[ -n "$account" ]] || { err "Żadne zapisane konto Cloudflare nie ma domeny $2."; return 1; }
+  CLOUDFLARE_API_TOKEN="$(cloudflare_token "$account")" TUNNEL_TOKEN="$(meta_get "$PANEL_TUNNEL_DIR/.env" TUNNEL_TOKEN)" \
     CLOUDFLARE_TUNNEL_SERVICE="http://127.0.0.1:$(panel_port)" python3 -I "$CLOUDFLARE_HELPER" "$1" "$2" >&2
 }
 
@@ -1983,13 +2112,21 @@ cmd_panel_tunnel() {
 # CERTYFIKATY (CERTBOT)
 # ============================================================================
 certbot() {
-  local image="$CERTBOT_IMAGE" extra=()
+  local image="$CERTBOT_IMAGE" extra=() account
   mkdir -p "$CERTBOT_DIR" "$ACME_WEBROOT"
   if cloudflare_token_set; then
     # Ten obraz ma też zwykłą metodę webroot, więc obsłuży wszystkie certyfikaty.
     image="$CERTBOT_CLOUDFLARE_IMAGE"
-    printf 'dns_cloudflare_api_token = %s\n' "$(cloudflare_token)" | write_file "$CERTBOT_CLOUDFLARE_INI" 600 || return 1
-    extra=(-v "$CERTBOT_CLOUDFLARE_INI:/cloudflare.ini:ro")
+    mkdir -p "$CERTBOT_CLOUDFLARE_DIR" && chmod 700 "$CERTBOT_CLOUDFLARE_DIR" || return 1
+    while IFS= read -r account; do
+      certbot_credentials "$account" | write_file "$CERTBOT_CLOUDFLARE_DIR/$account.ini" 600 || return 1
+    done < <(cf_accounts)
+    extra=(-v "$CERTBOT_CLOUDFLARE_DIR:/cloudflare:ro")
+    # Certyfikaty sprzed obsługi wielu kont pamiętają ścieżkę /cloudflare.ini.
+    if [[ -f "$CERTBOT_CLOUDFLARE_DIR/$CF_DEFAULT.ini" ]]; then
+      cp -p "$CERTBOT_CLOUDFLARE_DIR/$CF_DEFAULT.ini" "$CERTBOT_CLOUDFLARE_INI" || return 1
+      extra+=(-v "$CERTBOT_CLOUDFLARE_INI:/cloudflare.ini:ro")
+    fi
   fi
   docker run --rm -v "$CERTBOT_DIR:/etc/letsencrypt" -v "$ACME_WEBROOT:/webroot" ${extra[@]+"${extra[@]}"} "$image" "$@" >&2
 }
@@ -2018,8 +2155,8 @@ issue_cert() {
   local code=0 method=(--webroot -w /webroot)
   if has_cert "$FQDN"; then return 0; fi
   log "Wystawiam certyfikat dla $FQDN"
-  if cloudflare_token_set && cloudflare check "$FQDN"; then
-    method=(--dns-cloudflare --dns-cloudflare-credentials /cloudflare.ini --dns-cloudflare-propagation-seconds 30)
+  if [[ -n "$CF_ACCOUNT" ]] && cloudflare "$CF_ACCOUNT" check "$FQDN"; then
+    method=(--dns-cloudflare --dns-cloudflare-credentials "/cloudflare/$CF_ACCOUNT.ini" --dns-cloudflare-propagation-seconds 30)
   else
     # HAProxy musi zdążyć przeładować się i znaleźć kontener $ACME_CONTAINER.
     sleep 5
@@ -2146,12 +2283,12 @@ strip_block() {
 
 alias_taken() {
   local candidate=$1 file home
-  if { compgen -b; compgen -k; } | grep -Fxq -- "$candidate"; then return 0; fi
+  if { compgen -b; compgen -k; } | grep -Fx -- "$candidate" >/dev/null; then return 0; fi
   if type -P -- "$candidate" >/dev/null; then return 0; fi
   home="$(alias_user_home)"
   for file in "$(alias_file)" "$home/.bashrc" "$home/.bash_aliases"; do
     [[ -f "$file" ]] || continue
-    if strip_block "$file" "$NAME" | grep -Eq "^[[:space:]]*alias[[:space:]]+$candidate="; then return 0; fi
+    if strip_block "$file" "$NAME" | grep -E "^[[:space:]]*alias[[:space:]]+$candidate=" >/dev/null; then return 0; fi
   done
   return 1
 }
@@ -2230,6 +2367,7 @@ cmd_deploy() {
     proxy_preflight
   fi
   check_cloudflare_token
+  resolve_cf_account
   check_conflicts
   resolve_alias_name
   allocate_local_port
@@ -2258,10 +2396,10 @@ cmd_deploy() {
   rm -f "$(service_dir "$NAME")/.service.removed"
   if [[ "$PREV_GROUP" != "$GROUP" ]]; then release_group "$PREV_GROUP"; fi
   if [[ "$PREV_FQDN" != "$FQDN" ]]; then drop_cert "$PREV_FQDN"; fi
-  if [[ "$PREV_CLOUDFLARE" == "1" ]] && [[ "$PREV_FQDN" != "$FQDN" || "$CLOUDFLARE" != "1" ]]; then
-    cloudflare_release "$PREV_FQDN"
+  if [[ "$PREV_CLOUDFLARE" == "1" ]] && [[ "$PREV_FQDN" != "$FQDN" || "$CLOUDFLARE" != "1" || ( -n "$PREV_CF_ACCOUNT" && "$PREV_CF_ACCOUNT" != "$CF_ACCOUNT" ) ]]; then
+    cloudflare_release "$PREV_FQDN" "$PREV_CF_ACCOUNT"
   fi
-  if [[ "$CLOUDFLARE" == "1" ]] && cloudflare_token_set && ! cloudflare ensure "$FQDN"; then
+  if [[ "$CLOUDFLARE" == "1" ]] && cloudflare_token_set && ! cloudflare_ensure "$FQDN" "$CF_ACCOUNT"; then
     dns_ok=0
     warn "Nie ustawiono wpisów Cloudflare dla $FQDN. Popraw przyczynę i ponów: docker-service --name $NAME"
   fi
@@ -2306,7 +2444,7 @@ confirm_remove() {
 }
 
 cmd_remove() {
-  local dir group fqdn proxied line
+  local dir group fqdn proxied line cf_account
   require_service "$NAME"
   confirm_remove
   MODE="$(meta_get "$(meta_file "$NAME")" MODE)"
@@ -2315,6 +2453,7 @@ cmd_remove() {
   group="$(meta_get "$(meta_file "$NAME")" GROUP)"
   fqdn="$(meta_get "$(meta_file "$NAME")" FQDN)"
   proxied="$(meta_get "$(meta_file "$NAME")" CLOUDFLARE)"
+  cf_account="$(meta_get "$(meta_file "$NAME")" CF_ACCOUNT)"
   load_alias_owner "$(meta_file "$NAME")"
 
   EXCLUDE_NAME="$NAME"
@@ -2332,7 +2471,7 @@ cmd_remove() {
   release_group "$group"
   drop_cert "$fqdn"
   docker image rm "$(rollback_tag)" >/dev/null 2>&1 || true
-  if [[ "$proxied" == "1" ]]; then cloudflare_release "$fqdn"; fi
+  if [[ "$proxied" == "1" ]]; then cloudflare_release "$fqdn" "$cf_account"; fi
   if [[ "$NAME" == "registry" && -f "$dir/.credentials" ]]; then docker logout "$fqdn" >/dev/null 2>&1 || true; fi
 
   if [[ $KEEP_DATA -eq 1 ]]; then
@@ -2809,7 +2948,7 @@ require_account() {
   getent passwd "$DOCKER_USER" >/dev/null || die "Na serwerze nie ma konta '$DOCKER_USER'."
 }
 
-is_docker_user() { docker_user_rows | grep -Fxq "$DOCKER_USER"$'\t1'; }
+is_docker_user() { docker_user_rows | grep -Fx "$DOCKER_USER"$'\t1' >/dev/null; }
 
 cmd_docker_user_add() {
   local answer
@@ -2858,7 +2997,7 @@ set_link() (
   NAME=$1 IMAGE="" MODE="" FQDN="" PORT="" EXT_PORT="" LOCAL_PORT="" PROTO="" RESTART="" SHELL_KIND=""
   ALIAS_NAME="" GROUP="" NETWORK="" TLS="" CLOUDFLARE="" ALIAS_USER="" ALIAS_SCOPE_ARG=""
   VOLUMES=() LINKS=()
-  PINNED="" PREVIOUS_IMAGE="" MEMORY="" CPUS=""
+  PINNED="" PREVIOUS_IMAGE="" MEMORY="" CPUS="" CF_ACCOUNT=""
   load_for_rewrite
   for link in ${LINKS[@]+"${LINKS[@]}"}; do
     if [[ "$link" != "$other" ]]; then kept+=("$link"); fi
@@ -2961,6 +3100,7 @@ main() {
   require_commands
   if [[ "$ACTION" == "list" ]]; then cmd_list; return 0; fi
   if [[ "$ACTION" == "ports" ]]; then cmd_ports; return 0; fi
+  if [[ "$ACTION" == "cloudflare-accounts" ]]; then cmd_cloudflare_accounts; return 0; fi
   if [[ "$ACTION" == "docker-users" ]]; then cmd_docker_users; return 0; fi
   if [[ "$ACTION" == "backups" ]]; then cmd_backups; return 0; fi
   if [[ "$ACTION" == "links" ]]; then cmd_links; return 0; fi

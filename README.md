@@ -73,6 +73,7 @@ Skrypt zapyta o wszystko po kolei.
 | Port w kontenerze | Port, na którym słucha aplikacja. Znajdziesz go w opisie obrazu. |
 | Certyfikat HTTPS | Darmowy certyfikat Let's Encrypt, odnawiany automatycznie. |
 | Domena działa przez Cloudflare | Zaznacz, jeśli przy domenie w Cloudflare świeci pomarańczowa chmurka albo używasz tunelu. |
+| Konto Cloudflare | Pojawia się, gdy masz zapisane konta. „Automatycznie” dobiera konto po domenie. |
 | Grupa sieci | Ta sama grupa dla usług, które mają się widzieć, np. sklepu i jego bazy. |
 | Wolumeny | Miejsca, w których usługa trzyma dane. Jeśli ich nie znasz, zaznacz automatyczne tworzenie. |
 | Zmienne środowiskowe | Ustawienia aplikacji, np. `POSTGRES_PASSWORD=...`. |
@@ -144,7 +145,7 @@ Własny magazyn obrazów Docker z hasłem i HTTPS. Wymaga HAProxy w kontenerze a
 
 ![Ustawienia Cloudflare](docs/screeny/cloudflare.jpg)
 
-Tu wkleisz tokeny, włączysz tunel i wybierzesz usługi, które idą przez Cloudflare. Zapisanych tokenów panel już nie pokaże. Szczegóły są w rozdziale [Cloudflare](#cloudflare-1).
+Tu dodasz konta Cloudflare, włączysz tunel i wybierzesz usługi, które idą przez Cloudflare. Zapisanych tokenów panel już nie pokaże. Szczegóły są w rozdziale [Cloudflare](#cloudflare-1).
 
 ### Alerty
 
@@ -276,6 +277,7 @@ Do wnętrza kontenera wejdziesz aliasem o nazwie usługi, np. `blog`, po ponowny
 | `--link A:B`, `--unlink A:B` | Łączy lub rozłącza dwie usługi. |
 | `--tls` | Certyfikat HTTPS. |
 | `--cloudflare` | Obsługa ruchu przez Cloudflare. |
+| `--cf-account NAZWA` | Konto Cloudflare usługi. `auto` dobiera je po domenie. |
 | `--alias`, `--no-alias` | Inna nazwa aliasu albo jego brak. |
 
 ### Pozostałe polecenia
@@ -293,6 +295,7 @@ Do wnętrza kontenera wejdziesz aliasem o nazwie usługi, np. `blog`, po ponowny
 | `dks --check` | Sprawdza usługi, certyfikaty i dysk. |
 | `dks --notify-test` | Wysyła próbny alert. |
 | `dks --docker-users` | Kto ma dostęp do Dockera. Zmiany: `--docker-user-add`, `--docker-user-remove`. |
+| `dks --cloudflare-accounts` | Konta Cloudflare i ich domeny. |
 | `dks --tunnel on`, `off` | Włącza lub wyłącza tunel Cloudflare. |
 | `dks --setup-haproxy-certs` | Podpina certyfikaty `dks` w HAProxy stojącym przed nginx. |
 | `dks --panel-tunnel DOMENA` | Wejście do panelu przez tunel Cloudflare. `off` je wyłącza. |
@@ -339,7 +342,29 @@ Z tokenem `dks` sam doda i usunie rekord DNS lub trasę tunelu, a certyfikat dos
 
 W Cloudflare utwórz token z uprawnieniem **Zone: DNS: Edit** tylko dla swojej domeny. Do tuneli dodaj **Account: Cloudflare Tunnel: Edit**. Panel sprawdzi token, zanim go zapisze.
 
-`dks` nie rusza rekordów, których sam nie utworzył. Jeśli domena ma już inny rekord, zobaczysz komunikat. Po usunięciu tokenu certyfikaty wystawione z jego pomocą przestaną się odnawiać.
+`dks` nie rusza rekordów, których sam nie utworzył. Jeśli domena ma już inny rekord, zobaczysz komunikat.
+
+### Kilka kont Cloudflare
+
+Domeny na różnych kontach? Zapisz token każdego z nich pod krótką nazwą, w widoku **Cloudflare** albo w terminalu:
+
+```bash
+sudo dks --cloudflare-token --cf-account fundacja
+```
+
+Wklej token, a potem naciśnij Enter i Ctrl+D. Przy tworzeniu usługi `dks` dobierze konto po domenie. Możesz też wybrać je samodzielnie, na liście w panelu lub opcją:
+
+```bash
+sudo dks --name blog --image ghost:5 --mode subdomain --domain blog.example.com --port 2368 --cloudflare --cf-account fundacja
+```
+
+Jeśli wybrane konto nie ma tej domeny, `dks` odmówi, zanim cokolwiek zmieni. Konta i ich domeny pokaże `sudo dks --cloudflare-accounts`. Konta, z którego korzysta jakaś usługa, nie da się usunąć.
+
+Tunel należy zawsze do jednego konta, więc przez tunel pójdą tylko domeny z tego samego konta.
+
+### Globalny klucz API
+
+`dks` przyjmie też globalny klucz API, ale najpierw ostrzeże i poprosi o potwierdzenie oraz e-mail konta. **Taki klucz daje władzę nad całym kontem Cloudflare**: wszystkimi domenami, pocztą i płatnościami. Kto przejmie serwer, przejmie też konto. Wybierz osobny token, jeśli tylko możesz.
 
 ## Zapora (Ubuntu i Debian)
 
@@ -454,7 +479,7 @@ sudo systemctl disable --now docker-panel docker-service-renew.timer docker-serv
 ```
 
 ```bash
-sudo rm -rf /usr/local/lib/docker-panel /usr/local/lib/docker-service /etc/docker-panel /etc/docker-service.conf /etc/docker-service-cloudflare.token /usr/local/sbin/docker-service /usr/local/sbin/dks /usr/local/sbin/docker-panel /usr/local/sbin/docker-service-firewall /etc/systemd/system/docker-panel.service /etc/systemd/system/docker-service-renew.service /etc/systemd/system/docker-service-renew.timer /etc/systemd/system/docker-service-backup.service /etc/systemd/system/docker-service-backup.timer /etc/systemd/system/docker-service-check.service /etc/systemd/system/docker-service-check.timer /etc/docker-service-notify.json
+sudo rm -rf /usr/local/lib/docker-panel /usr/local/lib/docker-service /etc/docker-panel /etc/docker-service.conf /etc/docker-service-cloudflare.token /etc/docker-service-cloudflare.d /usr/local/sbin/docker-service /usr/local/sbin/dks /usr/local/sbin/docker-panel /usr/local/sbin/docker-service-firewall /etc/systemd/system/docker-panel.service /etc/systemd/system/docker-service-renew.service /etc/systemd/system/docker-service-renew.timer /etc/systemd/system/docker-service-backup.service /etc/systemd/system/docker-service-backup.timer /etc/systemd/system/docker-service-check.service /etc/systemd/system/docker-service-check.timer /etc/docker-service-notify.json
 ```
 
 Katalogi `/opt/haproxy`, `/etc/haproxy`, `/var/lib/docker-service` (certyfikaty) i `/var/backups/docker-service-data` (kopie danych) usuń ręcznie, jeśli nie są już potrzebne.

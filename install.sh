@@ -73,7 +73,7 @@ install_nginx_mode() {
   if grep -Eq '^PROXY=nginx' /etc/docker-service.conf 2>/dev/null; then fresh=0; fi
   config_from "$SRC/nginx/docker-service.conf" '^PROXY=nginx'
   # BigBlueButton: port 443 ma HAProxy, a nginx słucha za nim z proxy_protocol.
-  if ss -Hltnp 'sport = :443' | grep -q '"haproxy"'; then
+  if ss -Hltnp 'sport = :443' | grep '"haproxy"' >/dev/null; then
     listen="$(nginx -T 2>/dev/null | sed -nE 's/^[[:space:]]*listen[[:space:]]+(127\.0\.0\.1:[0-9]+)[^;]*proxy_protocol.*/\1 proxy_protocol/p' | sort -u | paste -sd ';' -)"
   fi
   if [[ -n "$listen" && $fresh -eq 1 ]]; then

@@ -134,8 +134,25 @@ try:
         check("adres WWW po HTTPS", [s["url"] for s in call("GET", "services")[1]["services"] if s["name"] == "blog"]
               == ["https://blog.example.com/"])
         result = call("GET", "cloudflare")[1]
-        check("stan Cloudflare", result == {"apiToken": False, "tunnelSupported": True, "tunnelToken": False,
+        check("stan Cloudflare", result == {"accounts": [], "tunnelSupported": True, "tunnelToken": False,
                                             "tunnelEnabled": False, "tunnelRunning": False}, result)
+        cloud = ROOT / "cf.d"
+        cloud.mkdir(exist_ok=True)
+        (cloud / "prywatne.token").write_text("ja@example.com:" + "a" * 37)
+        (cloud / "prywatne.domains").write_text("example.net, example.org\n")
+        result = call("GET", "cloudflare")
+        check("konta z domenami, bez sekretów", result[1]["accounts"] == [
+            {"name": "prywatne", "globalKey": True, "domains": ["example.net", "example.org"]}]
+            and "aaaa" not in json.dumps(result), result)
+        key = {"account": "nowe", "token": "b" * 37, "email": "ja@example.com"}
+        check("klucz globalny bez zgody odrzucony", call("POST", "cloudflare/token", key)[0] == 400)
+        check("klucz globalny bez e-maila odrzucony",
+              call("POST", "cloudflare/token", {**key, "email": "", "acceptGlobalKey": True})[0] == 400)
+        check("zła nazwa konta", call("POST", "cloudflare/token", {"account": "../x", "token": "t" * 30})[0] == 400)
+        check("złe konto przy tworzeniu", call("POST", "services", {**web, "name": "inny", "domain": "x.example.net",
+                                                                    "cloudflare": True, "cfAccount": "--x"})[0] == 400)
+        for path in cloud.iterdir():
+            path.unlink()
         tunnel = base64.b64encode(json.dumps({"a": "a" * 32, "t": "b" * 32, "s": "sekret"}).encode()).decode()
         check("zły token tunelu", call("POST", "cloudflare/tunnel-token", {"token": "abc"})[0] == 422)
         check("token tunelu", call("POST", "cloudflare/tunnel-token", {"token": tunnel})[0] == 200)

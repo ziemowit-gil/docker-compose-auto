@@ -2,7 +2,7 @@
 # Testy na atrapach (bez Dockera, HAProxy i roota): bash tests/run.sh [część...]
 # Części nie zależą od siebie i działają równolegle, każda we własnym katalogu.
 set -uo pipefail
-PARTS=(nginx webports core recovery frontend container networks tls ports firewall volumes links internal limits notify update users backup cloudflare access paneltunnel panel operations account)
+PARTS=(nginx webports core recovery frontend container networks tls ports firewall volumes links cfaccounts internal limits notify update users backup cloudflare access paneltunnel panel operations account)
 
 if [[ "${1:-}" != "--part" ]]; then
   [[ $# -eq 0 ]] || PARTS=("$@")
@@ -584,6 +584,53 @@ check "ustawienia usunięte" fails test -e "$NOTIFY_FILE"
 check "e-mail" python3 -B "$TESTS/notify_test.py"
 }
 
+test_cfaccounts() {
+cf_setup
+stdin() { local text=$1; shift; printf '%s' "$text" | bash "$DS" "$@" >"$OUT" 2>&1; }
+check "pierwsze konto" stdin dobry-token-o-pelnej-dlugosci --cloudflare-token --cf-account fundacja
+check "drugie konto" stdin drugi-token-o-pelnej-dlugosci --cloudflare-token --cf-account prywatne
+check "zła nazwa konta odrzucona" fails stdin dobry-token-o-pelnej-dlugosci --cloudflare-token --cf-account ../x
+check "tokeny tylko dla roota" test "$(ls -l "$CLOUDFLARE_ACCOUNTS_DIR"/*.token | cut -c1-10 | sort -u)" = "-rw-------"
+check "domeny zapisane dla panelu" test "$(cat "$CLOUDFLARE_ACCOUNTS_DIR/prywatne.domains")" = "example.net, example.org"
+check "lista kont" ds --cloudflare-accounts
+check "obie na liście" test "$(grep -cE '^(fundacja +Domeny: example.com|prywatne +Domeny: example.net, example.org)$' "$OUT")" -eq 2
+check "dobór konta po domenie" ds -n aa -i nginx -m subdomain -d a.example.net -p 80 --cloudflare
+check "rekord na właściwym koncie" grep -q '"A 203.0.113.9 a.example.net True docker-service"' "$CF"
+check "konto zapamiętane" grep -qx CF_ACCOUNT=prywatne "$BASE_DIR/aa/.service.conf"
+check "wybrane konto" ds -n bb -i nginx -m subdomain -d b.example.com -p 80 --cloudflare --cf-account fundacja
+check "certyfikat z tokenem tego konta" ds -n bb --tls
+check "poświadczenia konta" grep -q -- '--dns-cloudflare-credentials /cloudflare/fundacja.ini.* -d b.example.com' "$STUB_STATE/calls"
+check "konto bez tej domeny odrzucone" fails ds -n cc -i nginx -m subdomain -d c.example.com -p 80 --cloudflare --cf-account prywatne
+check "nic nie powstało" fails test -e "$BASE_DIR/cc"
+check "nieznane konto odrzucone" fails ds -n cc -i nginx -m subdomain -d c.example.com -p 80 --cloudflare --cf-account brak
+ds -n dd -i nginx -m subdomain -d d.example.edu -p 80 --cloudflare; code=$?
+check "domena spoza obu kont: usługa działa, kod 5" test "$code" -eq 5
+check "zmiana domeny dobiera drugie konto" ds -n bb -d b.example.org
+check "nowe konto" grep -qx CF_ACCOUNT=prywatne "$BASE_DIR/bb/.service.conf"
+check "stary rekord usunięty na pierwszym koncie" fails grep -q 'b.example.com' "$CF"
+check "używane konto nie do usunięcia" fails stdin "" --cloudflare-token --cf-account prywatne
+G="$(printf 'a%.0s' $(seq 37))"
+check "klucz globalny bez e-maila odrzucony" fails stdin "$G" --cloudflare-token --cf-account globalne --yes
+check "ostrzeżenie przed zapisem" grep -q 'pełną władzę nad całym kontem' "$OUT"
+check "zły e-mail do klucza" fails stdin "$G" --cloudflare-token --cf-account globalne --cf-email inny@example.com --yes
+check "nic nie zapisano" fails test -e "$CLOUDFLARE_ACCOUNTS_DIR/globalne.token"
+check "klucz globalny po potwierdzeniu" stdin "$G" --cloudflare-token --cf-account globalne --cf-email ja@example.com --yes
+check "ostrzega także z --yes" grep -q 'pełną władzę nad całym kontem' "$OUT"
+check "usługa na koncie z kluczem globalnym" ds -n gg -i nginx -m subdomain -d g.example.net -p 80 --cloudflare --tls --cf-account globalne
+check "poświadczenia certbota" test "$(tr '\n' ' ' <"$CERTBOT_CLOUDFLARE_DIR/globalne.ini")" = "dns_cloudflare_email = ja@example.com dns_cloudflare_api_key = $G "
+check "klucz nie trafia do argumentów" fails grep -q "$G" "$STUB_STATE/calls"
+ds --remove gg --yes
+check "nieużywane do usunięcia" stdin "" --cloudflare-token --cf-account fundacja
+check "drugie zostało" test -s "$CLOUDFLARE_ACCOUNTS_DIR/prywatne.token"
+stdin "$(printf '{"a":"%032d","t":"11111111-2222-3333-4444-555555555555","s":"x"}' 7 | base64 | tr -d '\n')" --tunnel-token
+ds --tunnel on; code=$?
+check "tunel innego konta: jasny błąd" test "$code" -eq 5
+check "komunikat" grep -q 'Tunel należy do innego konta' "$OUT"
+check "działający rekord nietknięty" grep -q '"A 203.0.113.9 a.example.net' "$CF"
+check "usunięcie" ds --remove aa --yes
+check "rekord usunięty" fails grep -q 'a.example.net' "$CF"
+}
+
 test_access() { python3 -B "$TESTS/access_test.py" || FAILED=1; }
 
 test_paneltunnel() {
@@ -692,7 +739,7 @@ check "lista kopii" ds --backups
 check "obie usługi na liście" test "$(cut -d' ' -f1 "$OUT" | sort -u | tr '\n' ' ')" = "app db "
 }
 
-test_cloudflare() {
+cf_setup() {
 export HAPROXY_RUNTIME=container HAPROXY_CERT_DIR="$ROOT/haproxy/certs" HAPROXY_TLS_CERT=/c/ CERTBOT_EMAIL=test@example.com
 cp "$TESTS/../haproxy/haproxy.cfg" "$HAPROXY_CFG"
 mkdir -p "$HAPROXY_CERT_DIR" "$STUB_STATE/containers" "$HAPROXY_COMPOSE_DIR"; echo running >"$STUB_STATE/containers/haproxy"
@@ -701,6 +748,10 @@ CF="$ROOT/cf.json"
 python3 -B "$TESTS/fake_cloudflare.py" "$CF" "$ROOT/cf.port" & trap "kill $!; rm -rf '$ROOT'" EXIT
 for _ in $(seq 100); do [[ -s "$ROOT/cf.port" ]] && break; /bin/sleep 0.1; done
 export CLOUDFLARE_API="http://127.0.0.1:$(cat "$ROOT/cf.port")" CLOUDFLARE_TRACE_URL="http://127.0.0.1:$(cat "$ROOT/cf.port")/trace"
+}
+
+test_cloudflare() {
+cf_setup
 
 check "bez tokenu API nieużywane" ds -n app -i nginx -m subdomain -d app.example.com -p 80 --cloudflare
 check "brak rekordów" fails grep -q app.example.com "$CF"

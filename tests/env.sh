@@ -8,7 +8,7 @@ export ALIAS_FILE_SYSTEM="$ROOT/profile.d/docker-aliases.sh" DOCKER_SERVICE_CONF
 export PATH="$TESTS/stubs:$PATH"
 export HAPROXY_COMPOSE_DIR="$ROOT/haproxy-compose"
 export CLOUDFLARE_TOKEN_FILE="$ROOT/cloudflare.token" CLOUDFLARE_HELPER="$TESTS/../cloudflare.py"
-export CERTBOT_CLOUDFLARE_INI="$ROOT/cloudflare.ini"
+export CERTBOT_CLOUDFLARE_INI="$ROOT/cloudflare.ini" CERTBOT_CLOUDFLARE_DIR="$ROOT/cf-ini" CLOUDFLARE_ACCOUNTS_DIR="$ROOT/cf.d"
 export SERVICE_BACKUP_DIR="$ROOT/service-backups"
 export NOTIFY_FILE="$ROOT/notify.json" NOTIFY_HELPER="$TESTS/../notify.py" STATE_DIR="$ROOT/check-state"
 export DISK_ALERT_PERCENT=101  # wynik nie może zależeć od dysku, na którym idą testy

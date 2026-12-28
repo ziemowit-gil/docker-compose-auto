@@ -80,17 +80,29 @@
         <div class="section-head"><h2 id="cloudflare-title" tabindex="-1">Cloudflare</h2></div>
         <div class="cards">
           <form id="cf-api" class="card stack">
-            <h3>Token API</h3>
+            <h3>Konta Cloudflare</h3>
             <p id="cf-api-status"></p>
+            <ul id="cf-accounts" class="list" role="list" hidden></ul>
             <p class="hint">Z tokenem panel sam ustawia DNS usług idących przez Cloudflare. Token utworzysz w Cloudflare z uprawnieniem Zone: DNS: Edit, a do tunelu także Account: Cloudflare Tunnel: Edit.</p>
             <div class="field">
-              <label for="cf-api-token">Nowy token API</label>
+              <label for="cf-api-account">Nazwa konta</label>
+              <input id="cf-api-account" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. fundacja" list="cf-api-accounts" aria-describedby="cf-api-account-hint">
+              <datalist id="cf-api-accounts"></datalist>
+              <p id="cf-api-account-hint" class="hint">Dowolna krótka nazwa. Istniejąca nazwa oznacza wymianę tokenu.</p>
+              <label for="cf-api-token">Token API tego konta</label>
               <input id="cf-api-token" type="password" autocomplete="off" required>
+            </div>
+            <div id="cf-global" class="warning stack" hidden>
+              <p><strong>Uwaga: to globalny klucz API.</strong> Daje pełną władzę nad całym kontem Cloudflare: wszystkimi domenami, DNS, pocztą i płatnościami. Kto przejmie ten serwer, przejmie też konto. Bezpieczniejszy jest osobny token.</p>
+              <div class="field">
+                <label for="cf-api-email">E-mail konta Cloudflare</label>
+                <input id="cf-api-email" type="email" autocomplete="off">
+              </div>
+              <label class="choice"><input id="cf-api-accept" type="checkbox"> Rozumiem ryzyko i chcę użyć globalnego klucza</label>
             </div>
             <p id="cf-api-error" class="error" role="alert"></p>
             <div class="dialog-actions start">
               <button id="cf-api-save" class="primary">Sprawdź i zapisz</button>
-              <button type="button" id="cf-api-remove">Usuń token</button>
             </div>
           </form>
 
@@ -424,6 +436,21 @@
     </form>
   </dialog>
 
+  <dialog id="cf-dialog" aria-labelledby="cf-dialog-title">
+    <form id="cf-dialog-form" class="stack">
+      <h2 id="cf-dialog-title" tabindex="-1"></h2>
+      <div class="field">
+        <label for="cf-dialog-account">Konto</label>
+        <select id="cf-dialog-account"></select>
+      </div>
+      <p id="cf-dialog-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="cf-dialog-save" class="primary">Zapisz</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="confirm-dialog" aria-labelledby="confirm-title">
     <form id="confirm-form" class="stack">
       <h2 id="confirm-title" tabindex="-1"></h2>
@@ -521,6 +548,11 @@
       <div id="create-web-options">
         <label class="choice"><input id="create-tls" type="checkbox"> Certyfikat HTTPS (Let's Encrypt)</label>
         <label class="choice"><input id="create-cloudflare" type="checkbox"> Domena działa przez Cloudflare</label>
+        <div id="create-cf-account-field" class="field" hidden>
+          <label for="create-cf-account">Konto Cloudflare</label>
+          <select id="create-cf-account" aria-describedby="create-cf-account-hint"></select>
+          <p id="create-cf-account-hint" class="hint">Na tym koncie powstanie rekord DNS, a certyfikat potwierdzi się przez DNS.</p>
+        </div>
       </div>
       <div class="field">
         <label for="create-group">Grupa sieci (opcjonalnie)</label>

@@ -28,10 +28,16 @@ class CloudflareError(Exception):
     pass
 
 
+def auth_headers():
+    # Dwukropek nie występuje w tokenach API, więc odróżnia zapis e-mail:klucz-globalny.
+    email, separator, key = TOKEN.rpartition(":")
+    return {"X-Auth-Email": email, "X-Auth-Key": key} if separator else {"Authorization": f"Bearer {TOKEN}"}
+
+
 def api(method, path, body=None):
     request = urllib.request.Request(
         API + path, method=method, data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+        headers={**auth_headers(), "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             data = json.load(response)
@@ -55,7 +61,7 @@ def find_zone(domain):
         name = ".".join(labels[start:])
         for zone in api("GET", "/zones?" + urllib.parse.urlencode({"name": name})) or []:
             if zone["name"] == name:
-                return zone["id"]
+                return zone
     return None
 
 
@@ -122,8 +128,10 @@ def update_route(domain, present):
 
 
 def ensure(domain):
-    zone = require_zone(domain)
-    connection = tunnel()
+    details = require_zone(domain)
+    zone, connection = details["id"], tunnel()
+    if connection and details.get("account", {}).get("id", connection[0]) != connection[0]:
+        raise CloudflareError(f"Tunel należy do innego konta Cloudflare niż domena {domain}. Użyj domeny z konta tunelu.")
     if connection:
         wanted = {"type": "CNAME", "content": f"{connection[1]}.cfargotunnel.com"}
     else:
@@ -155,11 +163,12 @@ def ensure(domain):
 
 
 def remove(domain):
-    zone = require_zone(domain)
+    details = require_zone(domain)
+    zone, connection = details["id"], tunnel()
     for record in address_records(zone, domain):
         if record.get("comment") == COMMENT:
             api("DELETE", f"/zones/{zone}/dns_records/{record['id']}")
-    if tunnel():
+    if connection and details.get("account", {}).get("id", connection[0]) == connection[0]:
         update_route(domain, False)
     return f"Usunięto wpisy Cloudflare dla {domain}."
 
@@ -168,7 +177,7 @@ def zones():
     names = [zone["name"] for zone in api("GET", "/zones?per_page=50") or []]
     if not names:
         raise CloudflareError("Token działa, ale nie ma dostępu do żadnej domeny.")
-    return "Domeny: " + ", ".join(names)
+    return "Domeny: " + ", ".join(sorted(names))
 
 
 def tunnel_check():

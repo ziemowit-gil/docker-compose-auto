@@ -68,6 +68,7 @@ h3 { margin: 0; font-size: 1rem; }
 .backup-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .backup .volume { padding: 6px 0; }
 .backup ul { margin: 0; padding: 0; list-style: none; }
+.warning { padding: 14px; border: 2px solid var(--bad); border-radius: 6px; }
 .plain { margin-top: 0; padding: 0; list-style: none; color: var(--bad); }
 .plain:empty { display: none; }
 .narrow { max-width: 440px; }
@@ -87,6 +88,7 @@ h3 { margin: 0; font-size: 1rem; }
 .list:empty { display: none; }
 .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .network { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) 80px; gap: 4px 20px; align-items: center; min-height: 64px; padding: 10px 16px; }
+.network.cf { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) 250px; }
 .network.wide { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) 150px; }
 .network + .network { border-top: 1px solid var(--line); }
 .network strong { overflow-wrap: anywhere; }
@@ -120,7 +122,7 @@ legend { padding: 0; margin-bottom: 4px; }
 
 @media (max-width: 1000px) {
   .cards { grid-template-columns: minmax(0, 1fr); }
-  .service, .network, .network.wide { grid-template-columns: minmax(0, 1fr); }
+  .service, .network, .network.wide, .network.cf { grid-template-columns: minmax(0, 1fr); }
   .network button { justify-self: start; }
 }
 @media (max-width: 560px) {

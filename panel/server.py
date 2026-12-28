@@ -75,6 +75,9 @@ ROUTE = re.compile(rf"/api/services/({NAME})/(env|logs|start|stop|restart|networ
 REPOSITORY_RE = re.compile(r"[a-z0-9]+(?:[._/-]+[a-z0-9]+)*\Z")
 TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 DOMAIN_RE = re.compile(r"[A-Za-z0-9.-]{3,253}\Z")
+GLOBAL_KEY_RE = re.compile(r"[0-9a-f]{37}\Z")
+EMAIL_RE = re.compile(r"[^@\s:]+@[^@\s:]+\.[^@\s:]+\Z")
+CF_ACCOUNT_RE = re.compile(r"(?!auto\Z)[a-z0-9][a-z0-9-]{0,30}\Z")
 ACCOUNT_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\Z")
 BACKUP_RE = re.compile(r"\d{8}-\d{6}\Z")
 NETWORK_ROUTE = re.compile(rf"/api/networks/({NAME})/remove\Z")
@@ -205,7 +208,8 @@ CONFIG_KEYS = {
     "PROXY": "haproxy",
     "HAPROXY_RUNTIME": "host", "HAPROXY_TLS_CERT": "", "HAPROXY_CERT_DIR": "", "HTTP_PORT": "80", "HTTPS_PORT": "443",
     "SERVICE_BACKUP_DIR": "/var/backups/docker-service-data", "SERVICE_BACKUP_REMOTE": "",
-    "CLOUDFLARE_TOKEN_FILE": "/etc/docker-service-cloudflare.token", "HAPROXY_COMPOSE_DIR": "/opt/haproxy",
+    "CLOUDFLARE_TOKEN_FILE": "/etc/docker-service-cloudflare.token",
+    "CLOUDFLARE_ACCOUNTS_DIR": "/etc/docker-service-cloudflare.d", "HAPROXY_COMPOSE_DIR": "/opt/haproxy",
     "NOTIFY_FILE": "/etc/docker-service-notify.json", "STATE_DIR": "/var/lib/docker-service/state",
 }
 config_cache = {"stamp": None, "values": {}}
@@ -313,6 +317,7 @@ def list_services():
             "port": meta.get("PORT", ""),
             "url": service_url(meta),
             "cloudflare": meta.get("CLOUDFLARE") == "1",
+            "cfAccount": meta.get("CF_ACCOUNT", ""),
             "memory": memory_megabytes(meta.get("MEMORY", "")),
             "cpus": meta.get("CPUS", ""),
             "pinned": meta.get("PINNED") == "1",
@@ -449,16 +454,29 @@ def restore_backup(body):
     return script_result(run([SCRIPT, "--restore", name, "--from", identifier, "--yes"], timeout=BACKUP_TIMEOUT))
 
 
+def cloudflare_accounts():
+    config = settings()
+    directory = Path(config["CLOUDFLARE_ACCOUNTS_DIR"])
+    files = [("domyslne", Path(config["CLOUDFLARE_TOKEN_FILE"]))]
+    files += [(path.name[:-len(".token")], path) for path in sorted(directory.glob("*.token"))]
+    accounts = []
+    for name, path in files:
+        if path.is_file() and path.stat().st_size > 0:
+            domains = directory / f"{name}.domains"
+            text = domains.read_text(encoding="utf-8").strip() if domains.is_file() else ""
+            accounts.append({"name": name, "globalKey": ":" in path.read_text(encoding="utf-8"), "domains": [item for item in text.split(", ") if item]})
+    return accounts
+
+
 def cloudflare_info():
     """Zwraca tylko informację, że tokeny są ustawione, nigdy ich treść."""
     config = settings()
-    token = Path(config["CLOUDFLARE_TOKEN_FILE"])
     env_file = Path(config["HAPROXY_COMPOSE_DIR"]) / ".env"
     supported = config["HAPROXY_RUNTIME"] == "container" and (env_file.parent / "compose.yaml").is_file()
     env = read_meta(env_file) if supported and env_file.is_file() else {}
     enabled = "tunnel" in env.get("COMPOSE_PROFILES", "")
     return {
-        "apiToken": token.is_file() and token.stat().st_size > 0,
+        "accounts": cloudflare_accounts(),
         "tunnelSupported": supported,
         "tunnelToken": bool(env.get("TUNNEL_TOKEN")),
         "tunnelEnabled": enabled,
@@ -475,7 +493,20 @@ def change_cloudflare(action, body):
     token = body.get("token")
     if not isinstance(token, str) or "\0" in token or len(token) > 4096:
         raise ApiError(400, "Nieprawidłowy token.")
-    return script_result(run([SCRIPT, option], stdin=token))
+    args = [SCRIPT, option]
+    if action == "token":
+        account = body.get("account")
+        if not isinstance(account, str) or not CF_ACCOUNT_RE.match(account):
+            raise ApiError(400, "Nazwa konta: małe litery, cyfry i -, np. fundacja.")
+        args += ["--cf-account", account]
+        if GLOBAL_KEY_RE.match(token.strip()):
+            email = body.get("email")
+            if body.get("acceptGlobalKey") is not True:
+                raise ApiError(400, "To globalny klucz API. Potwierdź, że znasz ryzyko, albo użyj osobnego tokenu.")
+            if not isinstance(email, str) or not EMAIL_RE.match(email):
+                raise ApiError(400, "Podaj e-mail konta Cloudflare, do którego należy klucz.")
+            args += ["--cf-email", email, "--yes"]
+    return script_result(run(args, stdin=token))
 
 
 def list_docker_users():
@@ -567,6 +598,15 @@ def text_field(body, key, label, required=True):
     return value
 
 
+def cf_account_args(body):
+    account = body.get("cfAccount") or ""
+    if account == "":
+        return []
+    if account != "auto" and (not isinstance(account, str) or not CF_ACCOUNT_RE.match(account)):
+        raise ApiError(400, "Nieprawidłowe konto Cloudflare.")
+    return ["--cf-account", account]
+
+
 def create_service(name, body):
     """Składnię wartości sprawdza skrypt; tutaj tylko typy i to, czy usługa jest nowa."""
     if (BASE_DIR / name / ".service.conf").exists():
@@ -578,6 +618,7 @@ def create_service(name, body):
     if mode == "subdomain":
         args += ["--mode", mode, "--domain", text_field(body, "domain", "domena")]
         args += [f"--{flag}" for flag in ("tls", "cloudflare") if body.get(flag) is True]
+        args += cf_account_args(body)
     elif mode == "port":
         args += ["--mode", mode, "--external-port", text_field(body, "externalPort", "port zewnętrzny")]
     elif mode == "internal":
@@ -887,7 +928,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = update_service(name, body)
             elif action == "cloudflare":
                 option = "--cloudflare" if body.get("enabled") is True else "--no-cloudflare"
-                result = script_result(run([SCRIPT, "--name", name, option]))
+                account = cf_account_args(body) if option == "--cloudflare" else []
+                result = script_result(run([SCRIPT, "--name", name, option, *account]))
             else:
                 result = script_result(run([SCRIPT, f"--{action}", name], timeout=BACKUP_TIMEOUT))
             self.send_json(200, result)

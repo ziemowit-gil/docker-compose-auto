@@ -217,7 +217,7 @@ add_rules() {
 
 # Istniejąca reguła SSH zostaje: "ufw allow" zamieniłoby ostrzejsze "limit" na "allow".
 ssh_already_open() {
-  ufw show added | grep -Eq "^ufw (allow|limit) ($1(/tcp)?|OpenSSH)( |\$)"
+  ufw show added | grep -E "^ufw (allow|limit) ($1(/tcp)?|OpenSSH)( |\$)" >/dev/null
 }
 
 main() {
@@ -243,7 +243,7 @@ main() {
   remove_old_rules
   if [[ $REMOVE -eq 0 ]]; then add_rules; fi
 
-  if ufw status | grep -q '^Status: active'; then
+  if ufw status | grep '^Status: active' >/dev/null; then
     active=1
     if ! ufw reload >/dev/null; then
       restore_files

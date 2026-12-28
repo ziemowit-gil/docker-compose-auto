@@ -663,6 +663,7 @@ function updateCreateMode() {
   const mode = checked("create-mode");
   const web = mode === "subdomain";
   $("create-domain-field").hidden = $("create-web-options").hidden = !web;
+  $("create-cf-account-field").hidden = !createAccounts || !($("create-tls").checked || $("create-cloudflare").checked);
   $("create-external-field").hidden = mode !== "port";
   $("create-port-field").hidden = mode === "internal";
   $("create-port").required = mode !== "internal";
@@ -670,11 +671,21 @@ function updateCreateMode() {
   $("create-external").required = mode === "port";
 }
 
+let createAccounts = false;
+
+async function loadCreateAccounts() {
+  const { accounts = [] } = await api("cloudflare").catch(() => ({}));
+  createAccounts = accounts.length > 0;
+  $("create-cf-account").replaceChildren(...cfAccountOptions(accounts));
+  updateCreateMode();
+}
+
 function openCreate() {
   // Po błędzie formularz zostaje wypełniony; czyści go dopiero udane utworzenie.
   $("create-groups").replaceChildren(...networks.filter((network) => network.group).map((network) => new Option(network.group)));
   $("create-error").textContent = "";
   loadRegistry();
+  loadCreateAccounts();
   updateCreateMode();
   $("create-dialog").showModal();
 }
@@ -692,6 +703,7 @@ async function createService(event) {
     port: $("create-port").value,
     tls: $("create-tls").checked,
     cloudflare: $("create-cloudflare").checked,
+    cfAccount: $("create-cf-account-field").hidden ? "" : $("create-cf-account").value,
     group: $("create-group").value,
     autoVolumes: $("create-auto-volumes").checked,
     volumes: nonEmptyLines($("create-volumes").value),
@@ -986,11 +998,18 @@ async function loadCloudflare() {
     notify(error.message, true);
     return;
   }
-  const { apiToken, tunnelSupported, tunnelToken, tunnelEnabled, tunnelRunning } = cloudflare;
-  $("cf-api-status").textContent = apiToken ? "Token jest ustawiony." : "Brak tokenu. Rekordy DNS ustawiasz ręcznie w Cloudflare.";
-  $("cf-api-remove").hidden = !apiToken;
+  const { accounts, tunnelSupported, tunnelToken, tunnelEnabled, tunnelRunning } = cloudflare;
+  $("cf-api-status").textContent = accounts.length ? "" : "Brak kont. Rekordy DNS ustawiasz ręcznie w Cloudflare.";
+  $("cf-api-accounts").replaceChildren(...accounts.map(({ name }) => new Option(name)));
+  $("cf-accounts").hidden = accounts.length === 0;
+  $("cf-accounts").replaceChildren(...accounts.map(({ name, domains, globalKey }) => {
+    const remove = el("button", { type: "button", textContent: "Usuń", onclick: () => removeCfAccount(name, remove) });
+    remove.setAttribute("aria-label", `Usuń konto ${name}`);
+    return el("li", { className: "volume" }, el("div", {}, el("strong", { textContent: name }), globalKey ? " (klucz globalny)" : "",
+      el("div", { className: "detail", textContent: domains.join(", ") })), remove);
+  }));
   $("cf-tunnel-body").hidden = !tunnelSupported;
-  $("cf-tunnel-status").textContent = !tunnelSupported ? "Tunel wymaga HAProxy w kontenerze."
+  $("cf-tunnel-status").textContent = !tunnelSupported ? "Tunel do stron wymaga HAProxy w kontenerze. Tunel do samego panelu włączysz na serwerze: dks --panel-tunnel."
     : tunnelRunning ? "Tunel działa." : tunnelEnabled ? "Tunel jest włączony, ale nie działa. Sprawdź token." : "Tunel jest wyłączony.";
   $("cf-tunnel-switch").hidden = !tunnelToken;
   $("cf-tunnel-switch").textContent = tunnelEnabled ? "Wyłącz tunel" : "Włącz tunel";
@@ -998,13 +1017,61 @@ async function loadCloudflare() {
 
   const web = services.filter((service) => service.mode === "subdomain");
   $("cf-services-empty").hidden = web.length > 0;
-  $("cf-services").replaceChildren(...web.map(({ name, fqdn, cloudflare: enabled }) => {
-    const toggle = el("button", { type: "button", textContent: enabled ? "Wyłącz" : "Włącz", onclick: () => toggleCloudflare(name, !enabled) });
-    toggle.dataset.focusKey = `cf:${name}`;
-    toggle.setAttribute("aria-label", `${toggle.textContent} Cloudflare: ${name}`);
-    return el("li", { className: "network" }, el("strong", { textContent: name }),
-      el("div", { className: "detail" }, el("div", { textContent: fqdn }), el("div", { textContent: enabled ? "przez Cloudflare" : "bezpośrednio" })), toggle);
+  $("cf-services").replaceChildren(...web.map((service) => {
+    const { name, fqdn, cloudflare: enabled, cfAccount } = service;
+    const several = accounts.length > 1;
+    const button = (key, label, handler) => {
+      const node = el("button", { type: "button", textContent: label, onclick: handler });
+      node.dataset.focusKey = `${key}:${name}`;
+      node.setAttribute("aria-label", `${label} Cloudflare: ${name}`);
+      return node;
+    };
+    const buttons = enabled
+      ? [several ? button("cf-change", "Zmień konto", () => openCfDialog(service)) : "", button("cf", "Wyłącz", () => toggleCloudflare(name, false))]
+      : [button("cf", "Włącz", () => (several ? openCfDialog(service) : toggleCloudflare(name, true)))];
+    return el("li", { className: "network cf" }, el("strong", { textContent: name }),
+      el("div", { className: "detail" }, el("div", { textContent: fqdn }),
+        el("div", { textContent: enabled ? `przez Cloudflare${cfAccount ? ` (konto ${cfAccount})` : ""}` : "bezpośrednio" })),
+      el("div", { className: "actions" }, ...buttons));
   }));
+}
+
+const cfAccountOptions = (accounts) => [new Option("Automatycznie, według domeny", "auto"),
+  ...accounts.map(({ name, domains }) => new Option(domains.length ? `${name} (${domains.join(", ")})` : name, name))];
+
+let cfTarget = "";
+
+function openCfDialog({ name, cfAccount, cloudflare: enabled }) {
+  cfTarget = name;
+  $("cf-dialog-title").textContent = `Cloudflare: ${name}`;
+  $("cf-dialog-account").replaceChildren(...cfAccountOptions(cloudflare.accounts));
+  $("cf-dialog-account").value = enabled && cfAccount ? cfAccount : "auto";
+  $("cf-dialog-error").textContent = "";
+  $("cf-dialog").showModal();
+}
+
+async function saveCfDialog(event) {
+  event.preventDefault();
+  if (isLocked($("cf-dialog-save"))) return;
+  const name = cfTarget;
+  $("cf-dialog-error").textContent = "";
+  lock($("cf-dialog-save"), true);
+  try {
+    await track(name, "cloudflare", () => api(`services/${name}/cloudflare`, "POST", { enabled: true, cfAccount: $("cf-dialog-account").value }));
+    await refresh();
+    await loadCloudflare();
+    $("cf-dialog").close();
+  } catch (error) {
+    $("cf-dialog-error").textContent = error.message;
+  } finally {
+    lock($("cf-dialog-save"), false);
+  }
+}
+
+function removeCfAccount(name, button) {
+  if (confirm(`Usunąć konto ${name}? Certyfikaty potwierdzane przez to konto przestaną się odnawiać.`)) {
+    changeCloudflare("token", { account: name, token: "" }, $("cf-api-error"), button);
+  }
 }
 
 async function toggleCloudflare(name, enabled) {
@@ -1027,6 +1094,7 @@ async function changeCloudflare(action, body, error, button) {
     const { healthy, partial, output } = await api(`cloudflare/${action}`, "POST", body);
     notify(healthy && !partial ? lastInfo(output) : `Zapisano, ale nie wszystko się udało.\n${output}`, !healthy || partial);
     $("cf-api").reset();
+    updateGlobalKeyWarning();
     $("cf-tunnel").reset();
   } catch (problem) {
     notify("");
@@ -1036,14 +1104,20 @@ async function changeCloudflare(action, body, error, button) {
   loadCloudflare();
 }
 
+// Ostrzeżenie pojawia się, zanim klucz opuści przeglądarkę.
+function updateGlobalKeyWarning() {
+  const globalKey = /^[0-9a-f]{37}$/.test($("cf-api-token").value.trim());
+  $("cf-global").hidden = !globalKey;
+  $("cf-api-email").required = $("cf-api-accept").required = globalKey;
+  if (!globalKey) $("cf-api-accept").checked = false;
+}
+$("cf-api-token").oninput = updateGlobalKeyWarning;
 $("cf-api").onsubmit = (event) => {
   event.preventDefault();
-  changeCloudflare("token", { token: $("cf-api-token").value }, $("cf-api-error"), $("cf-api-save"));
-};
-$("cf-api-remove").onclick = () => {
-  if (confirm("Usunąć token API? Certyfikaty wystawione przez DNS przestaną się odnawiać.")) {
-    changeCloudflare("token", { token: "" }, $("cf-api-error"), $("cf-api-remove"));
-  }
+  changeCloudflare("token", {
+    account: $("cf-api-account").value.trim(), token: $("cf-api-token").value,
+    email: $("cf-api-email").value.trim(), acceptGlobalKey: $("cf-api-accept").checked,
+  }, $("cf-api-error"), $("cf-api-save"));
 };
 $("cf-tunnel").onsubmit = (event) => {
   event.preventDefault();
@@ -1306,6 +1380,8 @@ $("registry-gc").onclick = cleanRegistry;
 $("create-open").onclick = openCreate;
 $("create-form").onsubmit = createService;
 document.querySelectorAll('input[name="create-mode"]').forEach((input) => { input.onchange = updateCreateMode; });
+$("create-tls").onchange = $("create-cloudflare").onchange = updateCreateMode;
+$("cf-dialog-form").onsubmit = saveCfDialog;
 $("remove-form").onsubmit = removeService;
 $("update-form").onsubmit = (event) => {
   event.preventDefault();
