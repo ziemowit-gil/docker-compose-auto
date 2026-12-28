@@ -402,3 +402,7 @@ Panel na danych pokazowych, pod http://127.0.0.1:9180. Token wypisze się w term
 ```bash
 bash tests/demo.sh
 ```
+
+## Licencja
+
+[GPL-3.0](LICENSE). Możesz używać, zmieniać i rozpowszechniać ten kod. Jeśli rozpowszechniasz zmienioną wersję, udostępnij jej kod źródłowy na tej samej licencji. Program jest udostępniany bez żadnej gwarancji.
