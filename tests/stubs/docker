@@ -30,7 +30,7 @@ case "$1" in
     [[ -f "$C/$1" ]] || exit 1
     if [[ "$fmt" == *OOMKilled* ]]; then
       st() { cat "$STUB_STATE/$1-$n" 2>/dev/null || echo "$2"; }; n=$1
-      echo "$(cat "$C/$n")|$(st restarts 0)|$(st oom false)|$(st health "")"; exit 0
+      echo "$(cat "$C/$n")|$(st restarts 0)|$(st oom false)|$(st health "")$([[ "$fmt" != *RestartPolicy* ]] || echo "|$(st policy unless-stopped)")"; exit 0
     fi
     if [[ "$fmt" == *State.Status* && "$(cat "$STUB_STATE/run-$1" 2>/dev/null)" == sha-zly ]]; then echo restarting; exit 0; fi
     case "$fmt" in *.Image*) cat "$STUB_STATE/run-$1" 2>/dev/null || echo sha-1 ;; *Cmd*) echo '["haproxy","-f","/usr/local/etc/haproxy/conf.d"]' ;; *Status*) cat "$C/$1" ;; *RestartCount*) cat "$STUB_STATE/restarts-$1" 2>/dev/null || echo 0 ;; *project*) echo "$1" ;; esac ;;
@@ -39,12 +39,34 @@ case "$1" in
   stats) for f in "$C"/*; do [[ "$(cat "$f")" != running ]] || printf '%s\t%s\t%s\n' "${f##*/}" "1.25%" "48.5MiB / 512MiB"; done ;;
   logs) echo "przykładowy log kontenera" ;;
   ps) if [[ "$*" == *.Ports* ]]; then cat "$STUB_STATE/docker-ports" 2>/dev/null; exit 0; fi
-    for f in "$C"/*; do [[ -f $f ]] && printf '%s\t%s\tUp 2 minutes\n' "${f##*/}" "$(cat "$f")"; done; exit 0 ;;
+    want="$(sed -n 's/.*label=com.docker.compose.project=\([^ ]*\).*/\1/p' <<<"$*")"
+    for f in "$C"/*; do
+      [[ -f $f ]] || continue
+      n="${f##*/}" p="$(cat "$STUB_STATE/project-${f##*/}" 2>/dev/null)" s="$(cat "$f")"
+      [[ -f "$BASE_DIR/$n/.service.conf" ]] && p="$n"
+      [[ -z "$want" || "$p" == "$want" ]] || continue
+      up="Up 2 minutes"; [[ "$s" == running ]] || up="Exited (0) 2 minutes ago"
+      case "$*" in
+        *'{{.Label "com.docker.compose.project"}}|{{.Names}}'*) echo "$p|$n" ;;
+        *'{{.Image}}'*) printf '%s\t%s\t%s\t%s\t%s\n' "$n" "obraz/$n" "$s" "$up" "$p" ;;
+        *'{{.State}}'*) printf '%s\t%s\t%s\n' "$n" "$s" "$up" ;;
+        *) echo "$n" ;;
+      esac
+    done; exit 0 ;;
+  start|restart) echo running >"$C/$2" ;;
+  stop) echo exited >"$C/$2" ;;
   compose)
     shift; name=""; file=""
     while [[ $1 == -* ]]; do case $1 in -p) name=$2 ;; -f) file=$2 ;; esac; shift 2; done
     if [[ "$PWD" == *panel-tunnel ]]; then
       if [[ "$*" == "up -d" ]]; then echo running >"$C/dks-panel-tunnel"; else rm -f "$C/dks-panel-tunnel"; fi; exit 0
+    fi
+    if [[ -z "$file" && -n "$name" ]]; then # zestaw spoza dks, tylko po nazwie projektu
+      for f in "$STUB_STATE"/project-*; do
+        [[ "$(cat "$f")" == "$name" ]] || continue
+        n="${f##*/project-}"
+        case "$1" in logs) echo "log z $n" ;; stop) echo exited >"$C/$n" ;; start|restart) [[ "$(cat "$STUB_STATE/policy-$n" 2>/dev/null)" == no ]] || echo running >"$C/$n" ;; esac
+      done; exit 0
     fi
     if [[ "$*" == "up -d cloudflared" ]]; then echo running >"$C/cloudflared"; exit 0; fi
     if [[ "$*" == "rm -sf cloudflared" ]]; then rm -f "$C/cloudflared"; exit 0; fi

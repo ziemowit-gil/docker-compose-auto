@@ -63,7 +63,17 @@
       </div>
       <p id="host-usage" class="hint spaced-below"></p>
       <ul id="services" class="list" role="list"></ul>
-      <p id="empty" hidden>Nie ma jeszcze usług.</p>
+      <p id="empty" hidden>Nie ma jeszcze usług dks.</p>
+      <div id="stacks-section" hidden>
+        <div class="section-head spaced"><h3 id="stacks-title" tabindex="-1">Zestawy z serwera</h3></div>
+        <p class="hint spaced-below">Działały tu przed dks. Panel je pokazuje, uruchamia i zatrzymuje, ale nie zmienia ich plików ani danych.</p>
+        <ul id="stacks" class="list" role="list" aria-labelledby="stacks-title"></ul>
+      </div>
+      <div id="found-section" hidden>
+        <div class="section-head spaced"><h3 id="found-title" tabindex="-1">Znalezione na serwerze</h3></div>
+        <p class="hint spaced-below">Kontenery spoza panelu. Dodanie niczego nie przenosi ani nie zatrzymuje.</p>
+        <ul id="found" class="list" role="list" aria-labelledby="found-title"></ul>
+      </div>
       </section>
 
       <section data-view="kopie" aria-labelledby="backups-title" hidden>
@@ -447,6 +457,23 @@
       <div class="dialog-actions">
         <button type="button" data-close>Anuluj</button>
         <button id="cf-dialog-save" class="primary">Zapisz</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="adopt-dialog" aria-labelledby="adopt-title">
+    <form id="adopt-form" class="stack">
+      <h2 id="adopt-title" tabindex="-1"></h2>
+      <p id="adopt-containers" class="hint"></p>
+      <div class="field">
+        <label for="adopt-url">Adres strony (opcjonalnie)</label>
+        <input id="adopt-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://">
+        <p class="hint">Służy tylko do przycisku „Otwórz WWW”.</p>
+      </div>
+      <p id="adopt-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="adopt-save" class="primary">Dodaj do panelu</button>
       </div>
     </form>
   </dialog>

@@ -78,6 +78,14 @@ Skrypt zapyta o wszystko po kolei.
 | Wolumeny | Miejsca, w których usługa trzyma dane. Jeśli ich nie znasz, zaznacz automatyczne tworzenie. |
 | Zmienne środowiskowe | Ustawienia aplikacji, np. `POSTGRES_PASSWORD=...`. |
 
+### Zestawy, które działały już wcześniej
+
+Panel wykrywa kontenery uruchomione na serwerze bez `dks` i pokazuje je jako **Znalezione na serwerze**. Przycisk „Dodaj” umieszcza zestaw w panelu: zobaczysz jego stan, zużycie i logi, a także zatrzymasz go lub uruchomisz. Alerty obejmą go automatycznie.
+
+`dks` niczego przy tym nie przenosi, nie zatrzymuje i nie odtwarza. Pliki Compose, dane, adresy i nazwy kontenerów zostają takie, jak były. „Ukryj” usuwa tylko wpis z panelu.
+
+Takim zestawom `dks` nie robi kopii i ich nie aktualizuje, bo nie zna ich budowy. Rób to tak jak dotąd.
+
 ### Codzienne zadania
 
 - **Otwórz WWW** otwiera stronę usługi w nowej karcie. Mają go tylko usługi z domeną.
@@ -287,6 +295,8 @@ Do wnętrza kontenera wejdziesz aliasem o nazwie usługi, np. `blog`, po ponowny
 | `dks --list` | Lista usług i ich stan. |
 | `dks --start`, `--stop`, `--restart NAZWA` | Sterowanie usługą. |
 | `dks --ports`, `--networks`, `--links` | Zajęte porty, sieci, powiązania. |
+| `dks --discover` | Zestawy i kontenery, które działają poza `dks`. |
+| `dks --adopt NAZWA --url ADRES` | Dodaje taki zestaw do panelu. `--unadopt` go ukrywa. |
 | `dks --update NAZWA` | Aktualizuje obraz. Opcje: `--image`, `--backup-first`. |
 | `dks --rollback NAZWA` | Wraca do poprzedniej wersji obrazu. |
 | `dks --backup NAZWA`, `--backup-all` | Robi kopię. `--live` nie zatrzymuje usługi, ale kopia bazy może być niespójna. |
@@ -415,7 +425,7 @@ sudo dks --setup-haproxy-certs
 
 Polecenie dopisuje jeden katalog do linii `bind` z portem 443, sprawdza konfigurację i przeładowuje HAProxy bez zrywania połączeń. Domyślny certyfikat się nie zmienia, a przy błędzie wraca poprzedni plik.
 
-Aktualizacja BigBlueButton może tę zmianę nadpisać i strony z `dks` pokażą wtedy ostrzeżenie. Jeśli masz włączone [alerty](#alerty), dostaniesz wiadomość; wystarczy ponowić powyższe polecenie. Opcja `--cloudflare` w tym układzie nie działa. Pierwszą zmianę zrób poza godzinami spotkań.
+Aktualizacja BigBlueButton może tę zmianę nadpisać i strony z `dks` pokażą wtedy ostrzeżenie. Jeśli masz włączone [alerty](#alerty), dostaniesz wiadomość; wystarczy ponowić powyższe polecenie. Pierwszą zmianę zrób poza godzinami spotkań.
 
 ## HAProxy na hoście
 
@@ -479,7 +489,7 @@ sudo systemctl disable --now docker-panel docker-service-renew.timer docker-serv
 ```
 
 ```bash
-sudo rm -rf /usr/local/lib/docker-panel /usr/local/lib/docker-service /etc/docker-panel /etc/docker-service.conf /etc/docker-service-cloudflare.token /etc/docker-service-cloudflare.d /usr/local/sbin/docker-service /usr/local/sbin/dks /usr/local/sbin/docker-panel /usr/local/sbin/docker-service-firewall /etc/systemd/system/docker-panel.service /etc/systemd/system/docker-service-renew.service /etc/systemd/system/docker-service-renew.timer /etc/systemd/system/docker-service-backup.service /etc/systemd/system/docker-service-backup.timer /etc/systemd/system/docker-service-check.service /etc/systemd/system/docker-service-check.timer /etc/docker-service-notify.json
+sudo rm -rf /usr/local/lib/docker-panel /usr/local/lib/docker-service /etc/docker-panel /etc/docker-service.conf /etc/docker-service-cloudflare.token /etc/docker-service-cloudflare.d /etc/docker-service-stacks.d /usr/local/sbin/docker-service /usr/local/sbin/dks /usr/local/sbin/docker-panel /usr/local/sbin/docker-service-firewall /etc/systemd/system/docker-panel.service /etc/systemd/system/docker-service-renew.service /etc/systemd/system/docker-service-renew.timer /etc/systemd/system/docker-service-backup.service /etc/systemd/system/docker-service-backup.timer /etc/systemd/system/docker-service-check.service /etc/systemd/system/docker-service-check.timer /etc/docker-service-notify.json
 ```
 
 Katalogi `/opt/haproxy`, `/etc/haproxy`, `/var/lib/docker-service` (certyfikaty) i `/var/backups/docker-service-data` (kopie danych) usuń ręcznie, jeśli nie są już potrzebne.

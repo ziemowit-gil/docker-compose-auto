@@ -90,6 +90,9 @@ fi
 # Stały adres kontenera cloudflared z haproxy/compose.yaml.
 : "${CLOUDFLARED_IP:=10.209.0.10}"
 
+# Istniejące zestawy pokazywane w panelu (--adopt): tylko wpisy, bez zmian w samych zestawach.
+: "${STACKS_DIR:=/etc/docker-service-stacks.d}"
+
 # Opcjonalny token API Cloudflare (plik roota, tryb 600). Gdy istnieje, usługi z --cloudflare
 # dostają rekord DNS lub trasę tunelu, a certbot potwierdza domeny przez DNS.
 : "${CLOUDFLARE_TOKEN_FILE:=/etc/docker-service-cloudflare.token}"
@@ -177,7 +180,7 @@ ROLLBACK_ARMED=0
 CREATED_DIRS=()
 EXCLUDE_NAME=""
 PREV_EXT_PORT="" PREV_GROUP="" PREV_FQDN="" PREV_CLOUDFLARE="" PREV_CF_ACCOUNT="" CF_ACCOUNT="" CF_EMAIL="" PREV_MODE="" PREV_IMAGE=""
-CREATED_NETWORK=""
+CREATED_NETWORK="" STACK_URL=""
 
 # ============================================================================
 # NARZĘDZIA
@@ -227,6 +230,11 @@ Użycie:
   docker-service --registry-gc           zwolnienie miejsca po usuniętych obrazach
   docker-service --setup-haproxy-certs   podepnij certyfikaty dks w HAProxy przed nginx
   docker-service --renew-certs           odnowienie certyfikatów (robi to timer)
+
+Istniejące zestawy Compose i kontenery spoza dks:
+  docker-service --discover              co działa na serwerze poza dks
+  docker-service --adopt NAZWA [--url ADRES]   pokaż w panelu; niczego nie przenosi ani nie zatrzymuje
+  docker-service --unadopt NAZWA         ukryj w panelu; zestaw działa dalej
 
 Kopie i aktualizacje:
   docker-service --backup NAZWA [--live] kopia danych (na chwilę zatrzymuje usługę)
@@ -419,9 +427,6 @@ validate_tls_params() {
   if [[ "$MODE" != "subdomain" ]]; then
     [[ "$TLS" != "1" && "$CLOUDFLARE" != "1" ]] || die "--tls i --cloudflare działają tylko w trybie subdomain."
   fi
-  if [[ "$PROXY" == "nginx" && "$CLOUDFLARE" == "1" && "$NGINX_HTTPS_LISTEN" == *proxy_protocol* ]]; then
-    die "--cloudflare nie działa, gdy przed nginx stoi HAProxy (proxy_protocol): nginx nie odczyta prawdziwego adresu klienta."
-  fi
   [[ "$TLS" == "1" ]] || return 0
   if [[ "$PROXY" == "nginx" ]]; then
     require_upstream_certs
@@ -497,7 +502,7 @@ parse_args() {
       --cloudflare) CLOUDFLARE=1; shift; continue ;;
       --no-cloudflare) CLOUDFLARE=0; shift; continue ;;
       --porcelain) PORCELAIN=1; shift; continue ;;
-      --list|--ports|--networks|--links|--setup-haproxy-certs|--check|--notify-config|--notify-test|--docker-users|--backups|--backup-all|--cloudflare-accounts|--cloudflare-token|--tunnel-token|--renew-certs|--registry-gc) ACTION="${opt#--}"; shift; continue ;;
+      --list|--ports|--networks|--links|--discover|--setup-haproxy-certs|--check|--notify-config|--notify-test|--docker-users|--backups|--backup-all|--cloudflare-accounts|--cloudflare-token|--tunnel-token|--renew-certs|--registry-gc) ACTION="${opt#--}"; shift; continue ;;
     esac
     [[ $# -ge 2 ]] || die "Nieznana opcja lub brak wartości: $opt (zobacz --help)"
     case "$opt" in
@@ -525,6 +530,7 @@ parse_args() {
       --subnet) SUBNET=$2 ;;
       --registry) ACTION="registry" FQDN="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ;;
       --from) RESTORE_ID=$2 ;;
+      --url) STACK_URL=$2 ;;
       --docker-user-add|--docker-user-remove) ACTION="${opt#--}"; DOCKER_USER=$2 ;;
       --cf-account) CF_ACCOUNT=$2 ;;
       --cf-email) CF_EMAIL=$2 ;;
@@ -535,7 +541,7 @@ parse_args() {
       --tunnel) ACTION="tunnel" TUNNEL_SWITCH=$2 ;;
       --link|--unlink) ACTION="${opt#--}"; LINK_PAIR=$2 ;;
       --network-create|--network-remove) ACTION="${opt#--}"; GROUP=$2 ;;
-      --remove|--start|--stop|--restart|--apply-env|--backup|--restore|--update|--rollback) ACTION="${opt#--}"; NAME=$2 ;;
+      --adopt|--unadopt|--remove|--start|--stop|--restart|--apply-env|--backup|--restore|--update|--rollback) ACTION="${opt#--}"; NAME=$2 ;;
       *) die "Nieznana opcja: $opt (zobacz --help)" ;;
     esac
     shift 2
@@ -1559,15 +1565,33 @@ nginx_listen() {
   done < <(tr ';' '\n' <<<"$1")
 }
 
-# nginx_location SCHEMAT: przekazanie ruchu do kontenera, także WebSocket
+behind_proxy_protocol() { [[ "$NGINX_HTTPS_LISTEN" == *proxy_protocol* ]]; }
+
+# Za HAProxy adres z proxy_protocol to Cloudflare, a nie odwiedzający. Nagłówkowi
+# CF-Connecting-IP wierzymy tylko wtedy, gdy połączenie przyszło z adresów Cloudflare.
+nginx_client_variable() {
+  if ! behind_proxy_protocol || [[ ! -f "$CLOUDFLARE_IPS_FILE" ]]; then return 0; fi
+  printf '\ngeo $proxy_protocol_addr $docker_service_from_cf {\n    default 0;\n'
+  grep -Ev '^(#|$)' "$CLOUDFLARE_IPS_FILE" | grep -Fxv "$CLOUDFLARED_IP" | sed 's/.*/    & 1;/'
+  cat <<'EOF'
+}
+map $docker_service_from_cf$http_cf_connecting_ip $docker_service_client {
+    ~^1(?<docker_service_cf_ip>[0-9a-fA-F.:]+)$ $docker_service_cf_ip;
+    default $proxy_protocol_addr;
+}
+EOF
+}
+
+# nginx_location SCHEMAT [ZMIENNA_Z_ADRESEM]: przekazanie ruchu do kontenera, także WebSocket
 nginx_location() {
+  local client="${2:-\$remote_addr}"
   cat <<EOF
     location / {
         proxy_pass http://127.0.0.1:$LOCAL_PORT;
         proxy_http_version 1.1;
         proxy_set_header Host \$http_host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Real-IP $client;
+        proxy_set_header X-Forwarded-For $client;
         proxy_set_header X-Forwarded-Proto $1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$docker_service_connection;
@@ -1590,7 +1614,7 @@ nginx_cloudflare_rules() {
 }
 
 render_nginx() {
-  local pem="$HAPROXY_CERT_DIR/$FQDN.pem"
+  local pem="$HAPROXY_CERT_DIR/$FQDN.pem" client=""
   printf '%s\n\nserver {\n' "$MANAGED_HEADER"
   nginx_listen "$NGINX_HTTP_LISTEN"
   printf '    server_name %s;\n' "$FQDN"
@@ -1612,29 +1636,38 @@ EOF
   fi
   printf '}\n'
 
-  has_cert "$FQDN" || return 0
+  # Cloudflare w trybie Full łączy się po HTTPS także bez naszego certyfikatu; za HAProxy
+  # taki ruch trafiłby bez tego bloku do przypadkowej strony.
+  has_cert "$FQDN" || { [[ "$CLOUDFLARE" == "1" ]] && ! tls_in_nginx; } || return 0
   printf '\nserver {\n'
   nginx_listen "$NGINX_HTTPS_LISTEN"
   printf '    server_name %s;\n' "$FQDN"
   nginx_limits
-  nginx_cloudflare_rules
+  if ! behind_proxy_protocol; then
+    nginx_cloudflare_rules
+  elif [[ "$CLOUDFLARE" == "1" ]]; then
+    client='$docker_service_client'
+  fi
   if tls_in_nginx; then
     printf '    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols TLSv1.2 TLSv1.3;\n' "$pem" "$pem"
-  elif [[ "$NGINX_HTTPS_LISTEN" == *proxy_protocol* ]]; then
+  elif behind_proxy_protocol; then
     printf '    set_real_ip_from 127.0.0.1;\n    real_ip_header proxy_protocol;\n'
   fi
-  nginx_location https
+  nginx_location https "$client"
   printf '}\n'
 }
 
 write_nginx() {
-  write_file "$(nginx_common_file)" 644 <<EOF || return 1
+  {
+    cat <<EOF
 $MANAGED_HEADER
 map \$http_upgrade \$docker_service_connection {
     default upgrade;
     ''      close;
 }
 EOF
+    nginx_client_variable
+  } | write_file "$(nginx_common_file)" 644 || return 1
   if [[ "$EXCLUDE_NAME" == "$NAME" || "$MODE" != "subdomain" ]]; then
     rm -f "$(nginx_file)"
   else
@@ -2485,8 +2518,116 @@ cmd_remove() {
   fi
 }
 
+# ============================================================================
+# ISTNIEJĄCE ZESTAWY
+# ============================================================================
+stack_file() { printf '%s/%s.conf' "$STACKS_DIR" "$1"; }
+is_stack() { [[ -f "$(stack_file "$1")" ]]; }
+
+# Wiersze: rodzaj (project|container), nazwa, liczba kontenerów. Bez usług dks i jego własnych kontenerów.
+discover_rows() {
+  local project name
+  docker ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Names}}' | while IFS='|' read -r project name; do
+    if [[ -n "$project" ]]; then printf 'project\t%s\n' "$project"; else printf 'container\t%s\n' "$name"; fi
+  done | sort | uniq -c | while read -r count kind name; do
+    valid_name "$name" || continue
+    [[ ! -f "$(meta_file "$name")" && "$name" != "$PANEL_TUNNEL_NAME" ]] || continue
+    [[ "$name" != "haproxy" || "$HAPROXY_RUNTIME" != "container" ]] || continue
+    printf '%s\t%s\t%s\n' "$kind" "$name" "$count"
+  done
+}
+
+cmd_discover() {
+  local kind name count
+  if [[ $PORCELAIN -eq 1 ]]; then discover_rows; return 0; fi
+  printf '%-24s %-12s %-12s %s\n' NAZWA RODZAJ KONTENERY "W PANELU"
+  discover_rows | while IFS=$'\t' read -r kind name count; do
+    printf '%-24s %-12s %-12s %s\n' "$name" "$([[ "$kind" == project ]] && echo zestaw || echo kontener)" "$count" "$(is_stack "$name" && echo tak || echo nie)"
+  done
+}
+
+cmd_adopt() {
+  local kind
+  require_name "$NAME"
+  [[ ! -f "$(meta_file "$NAME")" ]] || die "'$NAME' jest już usługą dks."
+  [[ -z "$STACK_URL" || "$STACK_URL" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/%-]*)?$ ]] || die "Nieprawidłowy adres: '$STACK_URL' (np. https://poczta.example.com)"
+  kind="$(discover_rows | awk -F '\t' -v n="$NAME" '$2 == n { k = $1 } END { print k }')"
+  [[ -n "$kind" ]] || die "Na serwerze nie ma zestawu ani kontenera '$NAME'. Lista: docker-service --discover"
+  if [[ -z "$STACK_URL" ]] && is_stack "$NAME"; then STACK_URL="$(meta_get "$(stack_file "$NAME")" URL)"; fi
+  mkdir -p "$STACKS_DIR"
+  printf 'NAME=%s\nKIND=%s\nURL=%s\n' "$NAME" "$kind" "$STACK_URL" | write_file "$(stack_file "$NAME")" 644
+  # Zestaw zatrzymany przed dodaniem nie jest awarią.
+  if [[ "$(stack_running "$NAME")" -eq 0 ]]; then : >"$STACKS_DIR/$NAME.stopped"; fi
+  log "'$NAME' jest w panelu. Zestaw działa tak jak dotąd."
+}
+
+cmd_unadopt() {
+  is_stack "$NAME" || die "'$NAME' nie jest dodanym zestawem."
+  rm -f "$(stack_file "$NAME")" "$STACKS_DIR/$NAME.stopped"
+  log "'$NAME' zniknął z panelu. Zestaw działa dalej."
+}
+
+stack_containers() {
+  if [[ "$(meta_get "$(stack_file "$1")" KIND)" == "project" ]]; then
+    docker ps -a --filter "label=com.docker.compose.project=$1" --format '{{.Names}}'
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+stack_running() {
+  local container count=0
+  while IFS= read -r container; do
+    if [[ "$(docker container inspect -f '{{.State.Status}}' "$container" 2>/dev/null)" == "running" ]]; then count=$((count + 1)); fi
+  done < <(stack_containers "$1")
+  printf '%s' "$count"
+}
+
+# Używa istniejących kontenerów: start i stop niczego nie odtwarzają ani nie aktualizują.
+stack_lifecycle() {
+  if [[ "$(meta_get "$(stack_file "$NAME")" KIND)" == "project" ]]; then
+    docker compose -p "$NAME" "$ACTION" >&2 || die "Docker nie wykonał polecenia '$ACTION' dla zestawu '$NAME'."
+  else
+    docker "$ACTION" "$NAME" >&2 || die "Docker nie wykonał polecenia '$ACTION' dla '$NAME'."
+  fi
+  if [[ "$ACTION" == "stop" ]]; then
+    : >"$STACKS_DIR/$NAME.stopped"
+    log "Zatrzymano zestaw '$NAME'."
+    return 0
+  fi
+  rm -f "$STACKS_DIR/$NAME.stopped"
+  sleep 5
+  if [[ -n "$(stack_problems "$NAME")" ]]; then
+    stack_problems "$NAME" | cut -f2 | while IFS= read -r line; do warn "$line"; done
+    exit "$EXIT_NOT_RUNNING"
+  fi
+  log "Zestaw '$NAME' działa."
+}
+
+# Wiersze jak w find_problems, po jednym na kontener zestawu
+stack_problems() {
+  local container state restarts oom health policy previous
+  while IFS= read -r container; do
+    IFS='|' read -r state restarts oom health policy < <(docker container inspect \
+      -f '{{.State.Status}}|{{.RestartCount}}|{{.State.OOMKilled}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.HostConfig.RestartPolicy.Name}}' \
+      "$container" 2>/dev/null || echo 'brak kontenera|0|false||') || true
+    # Kontener bez polityki restartu to zwykle jednorazowe zadanie, np. migracja bazy.
+    if [[ "$state" == "exited" && ( "$policy" == "no" || -z "$policy" ) ]]; then continue; fi
+    previous="$(restart_count "$container")"
+    if [[ "$state" != "running" ]]; then
+      printf 'stack-down:%s\tZestaw %s: kontener %s nie działa (stan: %s%s).\n' "$container" "$1" "$container" "$state" \
+        "$([[ "$oom" != "true" ]] || printf ', zabrakło mu pamięci')"
+    elif [[ "$health" == "unhealthy" ]]; then
+      printf 'stack-health:%s\tZestaw %s: test stanu kontenera %s zgłasza błąd.\n' "$container" "$1" "$container"
+    elif [[ "${restarts:-0}" -gt "${previous:-0}" ]]; then
+      printf 'stack-restarts:%s\tZestaw %s: kontener %s sam się restartuje (%s razy).\n' "$container" "$1" "$container" "$restarts"
+    fi
+  done < <(stack_containers "$1")
+}
+
 cmd_lifecycle() {
   local line
+  if [[ ! -f "$(meta_file "$NAME")" ]] && is_stack "$NAME"; then stack_lifecycle; return 0; fi
   require_service "$NAME"
   case "$ACTION" in
     start)
@@ -2539,6 +2680,11 @@ cmd_list() {
     [[ -n "$route" ]] || route="port $(meta_get "$meta" EXT_PORT)"
     state="$(docker container inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo brak)"
     printf '%-24s %-10s %-34s %s\n' "$name" "$state" "$route" "$(meta_get "$meta" IMAGE)"
+  done
+  for meta in "$STACKS_DIR"/*.conf; do
+    [[ -f "$meta" ]] || continue
+    name="$(meta_get "$meta" NAME)" route="$(meta_get "$meta" URL)"
+    printf '%-24s %-10s %-34s %s\n' "$name" "$([[ "$(stack_running "$name")" -gt 0 ]] && echo running || echo exited)" "${route:--}" "(zestaw)"
   done
 }
 
@@ -2829,6 +2975,12 @@ find_problems() {
     fi
   done
 
+  for meta in "$STACKS_DIR"/*.conf; do
+    [[ -f "$meta" ]] || continue
+    name="$(meta_get "$meta" NAME)"
+    if [[ ! -e "$STACKS_DIR/$name.stopped" ]]; then stack_problems "$name"; fi
+  done
+
   if [[ "$PROXY" == "nginx" ]]; then
     state=running
     if ! tls_in_nginx; then
@@ -2870,9 +3022,14 @@ restart_count() { [[ ! -f "$STATE_DIR/restarts" ]] || meta_get "$STATE_DIR/resta
 
 save_restart_counts() {
   local meta name
-  for meta in "$BASE_DIR"/*/"$META_NAME"; do
-    [[ -f "$meta" ]] || continue
-    name="$(meta_get "$meta" NAME)"
+  {
+    for meta in "$BASE_DIR"/*/"$META_NAME"; do
+      if [[ -f "$meta" ]]; then meta_get "$meta" NAME; fi
+    done
+    for meta in "$STACKS_DIR"/*.conf; do
+      if [[ -f "$meta" ]]; then stack_containers "$(meta_get "$meta" NAME)"; fi
+    done
+  } | while IFS= read -r name; do
     printf '%s=%s\n' "$name" "$(docker container inspect -f '{{.RestartCount}}' "$name" 2>/dev/null || echo 0)"
   done | write_file "$STATE_DIR/restarts" 600
 }
@@ -3103,6 +3260,7 @@ main() {
   if [[ "$ACTION" == "cloudflare-accounts" ]]; then cmd_cloudflare_accounts; return 0; fi
   if [[ "$ACTION" == "docker-users" ]]; then cmd_docker_users; return 0; fi
   if [[ "$ACTION" == "backups" ]]; then cmd_backups; return 0; fi
+  if [[ "$ACTION" == "discover" ]]; then cmd_discover; return 0; fi
   if [[ "$ACTION" == "links" ]]; then cmd_links; return 0; fi
   if [[ "$ACTION" == "networks" ]]; then cmd_networks; return 0; fi
 
@@ -3137,6 +3295,8 @@ main() {
     check) cmd_check ;;
     notify-config) cmd_notify_config ;;
     notify-test) cmd_notify_test ;;
+    adopt) cmd_adopt ;;
+    unadopt) cmd_unadopt ;;
     link) cmd_link ;;
     unlink) cmd_unlink ;;
     network-create) cmd_network_create ;;

@@ -80,6 +80,7 @@ EMAIL_RE = re.compile(r"[^@\s:]+@[^@\s:]+\.[^@\s:]+\Z")
 CF_ACCOUNT_RE = re.compile(r"(?!auto\Z)[a-z0-9][a-z0-9-]{0,30}\Z")
 ACCOUNT_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\Z")
 BACKUP_RE = re.compile(r"\d{8}-\d{6}\Z")
+STACK_ROUTE = re.compile(rf"/api/stacks/({NAME})/(logs|start|stop|restart|adopt|unadopt)\Z")
 NETWORK_ROUTE = re.compile(rf"/api/networks/({NAME})/remove\Z")
 
 sessions = {}
@@ -210,6 +211,7 @@ CONFIG_KEYS = {
     "SERVICE_BACKUP_DIR": "/var/backups/docker-service-data", "SERVICE_BACKUP_REMOTE": "",
     "CLOUDFLARE_TOKEN_FILE": "/etc/docker-service-cloudflare.token",
     "CLOUDFLARE_ACCOUNTS_DIR": "/etc/docker-service-cloudflare.d", "HAPROXY_COMPOSE_DIR": "/opt/haproxy",
+    "STACKS_DIR": "/etc/docker-service-stacks.d",
     "NOTIFY_FILE": "/etc/docker-service-notify.json", "STATE_DIR": "/var/lib/docker-service/state",
 }
 config_cache = {"stamp": None, "values": {}}
@@ -261,13 +263,15 @@ def usage():
     result = run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"], timeout=30)
     if result.returncode != 0:
         raise ApiError(502, "Docker nie odpowiada.")
-    services = {}
+    services, containers = {}, {}
     for line in result.stdout.splitlines():
         row = line.split("\t")
+        if len(row) == 3:
+            containers[row[0]] = {"cpu": float(re.sub(r"[^\d.]", "", row[1]) or 0), "memory": parse_size(row[2].split("/")[0])}
         if len(row) == 3 and (BASE_DIR / row[0] / ".service.conf").is_file():
             services[row[0]] = {"cpu": row[1], "memory": parse_size(row[2].split("/")[0])}
     disk = shutil.disk_usage(BASE_DIR)
-    return {"services": services, "host": {"memory": host_memory(), "disk": {"used": disk.used, "total": disk.total}}}
+    return {"services": services, "containers": containers, "host": {"memory": host_memory(), "disk": {"used": disk.used, "total": disk.total}}}
 
 
 def service_url(meta):
@@ -299,6 +303,54 @@ def container_states():
         raise ApiError(502, "Docker nie odpowiada.")
     rows = (line.split("\t") for line in result.stdout.splitlines())
     return {row[0]: (row[1], row[2]) for row in rows if len(row) == 3}
+
+
+def list_stacks():
+    """Zestawy dodane do panelu i te, które działają na serwerze, ale jeszcze w nim nie są."""
+    result = run(["docker", "ps", "-a", "--format",
+                  '{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.project"}}'], timeout=20)
+    if result.returncode != 0:
+        raise ApiError(502, "Docker nie odpowiada.")
+    groups = {}
+    for line in result.stdout.splitlines():
+        name, image, state, status, project = (line.split("\t") + [""] * 5)[:5]
+        kind = "project" if project else "container"
+        groups.setdefault((kind, project or name), []).append(
+            {"name": name, "image": image, "state": state, "status": status})
+    directory = Path(settings()["STACKS_DIR"])
+    adopted = []
+    for path in sorted(directory.glob("*.conf")):
+        meta = read_meta(path)
+        containers = groups.pop((meta.get("KIND"), meta.get("NAME")), [])
+        running = sum(item["state"] == "running" for item in containers)
+        for item in containers:
+            # Zakończona migracja w działającym zestawie to nie awaria.
+            item["finished"] = running > 0 and item["state"] == "exited" and item["status"].startswith("Exited (0)")
+        adopted.append({"name": meta["NAME"], "url": meta.get("URL", ""), "containers": containers, "running": running,
+                        "total": sum(not item["finished"] for item in containers)})
+    own = {"dks-panel-tunnel"} | ({"haproxy"} if settings()["HAPROXY_RUNTIME"] == "container" else set())
+    found = [{"name": name, "containers": [item["name"] for item in containers],
+              "running": sum(item["state"] == "running" for item in containers)}
+             for (_, name), containers in sorted(groups.items(), key=lambda item: item[0][1])
+             if NAME_RE.match(name) and name not in own and not (BASE_DIR / name / ".service.conf").is_file()]
+    return {"adopted": adopted, "found": found}
+
+
+def stack_logs(name):
+    path = Path(settings()["STACKS_DIR"]) / f"{name}.conf"
+    if not path.is_file():
+        raise ApiError(404, "Nie ma takiego zestawu.")
+    project = read_meta(path).get("KIND") == "project"
+    args = ["docker", "compose", "-p", name, "logs", "--no-color", "--tail", "100"] if project \
+        else ["docker", "logs", "--tail", "200", name]
+    return {"text": run(args, timeout=30).stdout}
+
+
+def change_stack(name, action, body):
+    args = [SCRIPT, f"--{action}", name]
+    if action == "adopt" and body.get("url"):
+        args += ["--url", text_field(body, "url", "adres")]
+    return script_result(run(args))
 
 
 def list_services():
@@ -811,10 +863,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"networks": list_networks()})
             return
         simple = {"/api/backups": list_backups, "/api/cloudflare": cloudflare_info,
-                  "/api/usage": usage, "/api/notifications": notifications,
+                  "/api/stacks": list_stacks, "/api/usage": usage, "/api/notifications": notifications,
                   "/api/docker-users": lambda: {"users": list_docker_users()}}
         if self.path in simple:
             self.send_json(200, simple[self.path]())
+            return
+        match = STACK_ROUTE.match(self.path)
+        if match and match.group(2) == "logs":
+            self.send_json(200, stack_logs(match.group(1)))
             return
         if self.path == "/api/ports":
             self.send_json(200, {"ports": list_ports()})
@@ -855,6 +911,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/registry"):
             self.registry(self.path[len("/api/registry"):], self.read_json())
+            return
+        match = STACK_ROUTE.match(self.path)
+        if match and match.group(2) != "logs":
+            name, action = match.groups()
+            body = self.read_json()
+            self.audit(f"stack {action} {name}")
+            self.send_json(200, change_stack(name, action, body))
             return
         if self.path == "/api/notifications":
             changes = {key: value for key, value in self.read_json().items() if key in ("webhook", "email")}

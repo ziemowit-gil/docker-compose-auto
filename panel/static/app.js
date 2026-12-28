@@ -13,6 +13,7 @@ const DONE_LABELS = { limits: "działa z nowymi limitami", cloudflare: "działa 
 const busy = new Map();
 let services = [];
 let networks = [];
+let stacks = { adopted: [], found: [] };
 let setupRequired = false;
 let networkTarget = null;
 let portTarget = null;
@@ -27,6 +28,7 @@ const openRows = new Set();
 let timer = null;
 let env = null;
 let logsName = "";
+let logsKind = "services";
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -88,7 +90,7 @@ function notify(message, bad = false) {
 async function refresh() {
   clearTimeout(timer);
   try {
-    [{ services }, { networks }] = await Promise.all([api("services"), api("networks")]);
+    [{ services }, { networks }, stacks] = await Promise.all([api("services"), api("networks"), api("stacks")]);
     const opened = $("app").hidden;
     $("login").hidden = true;
     $("app").hidden = false;
@@ -113,13 +115,14 @@ function render() {
   $("summary").textContent = services.length ? `działa ${running} z ${services.length}` : "";
   $("empty").hidden = services.length > 0;
   // Bez zmian nie przebudowujemy list, bo czytnik ekranu gubiłby miejsce co kilka sekund.
-  const snapshot = JSON.stringify([services.map((service) => ({ ...service, status: "" })), networks, [...busy], [...openRows]]);
+  const snapshot = JSON.stringify([services.map((service) => ({ ...service, status: "" })), networks, stacks, [...busy], [...openRows]]);
   if (snapshot === rendered) return;
   rendered = snapshot;
   const focused = document.activeElement?.dataset?.focusKey;
   $("services").replaceChildren(...services.map(renderService));
   $("networks").replaceChildren(...networks.map(renderNetwork));
   renderLinks();
+  renderStacks();
   if (focused) document.querySelector(`[data-focus-key="${CSS.escape(focused)}"]`)?.focus();
 }
 
@@ -168,11 +171,108 @@ async function loadUsage() {
     usage = await api("usage").catch(() => ({ services: {} }));
     const nodes = document.querySelectorAll("#services .usage");
     services.forEach((service, index) => { if (nodes[index]) nodes[index].textContent = usageText(service); });
+    document.querySelectorAll("#stacks .usage").forEach((node, index) => { node.textContent = stackUsage(stacks.adopted[index]); });
     const { memory, disk } = usage.host || {};
     $("host-usage").textContent = disk ? `Serwer: ${memory ? `pamięć ${formatMemory(memory.used)} z ${formatMemory(memory.total)}, ` : ""}dysk ${formatMemory(disk.used)} z ${formatMemory(disk.total)}` : "";
   }
   clearTimeout(usageTimer);
   usageTimer = setTimeout(loadUsage, 10000);
+}
+
+/* ---- Zestawy z serwera ---- */
+
+function stackUsage(stack) {
+  const items = (stack?.containers || []).map(({ name }) => usage.containers?.[name]).filter(Boolean);
+  if (!items.length) return "";
+  const sum = (key) => items.reduce((total, item) => total + item[key], 0);
+  return `pamięć ${formatMemory(sum("memory"))}, procesor ${sum("cpu").toFixed(2).replace(".", ",")}%`;
+}
+
+function renderStacks() {
+  const { adopted, found } = stacks;
+  $("stacks-section").hidden = adopted.length === 0;
+  $("found-section").hidden = found.length === 0;
+  $("stacks").replaceChildren(...adopted.map(renderStack));
+  $("found").replaceChildren(...found.map((item) => {
+    const add = el("button", { type: "button", textContent: "Dodaj", onclick: () => openAdopt(item) });
+    add.dataset.focusKey = `found:${item.name}`;
+    add.setAttribute("aria-label", `Dodaj do panelu: ${item.name}`);
+    return el("li", { className: "network" }, el("strong", { textContent: item.name }),
+      el("div", { className: "detail" }, el("div", { textContent: item.containers.join(", ") }),
+        el("div", { textContent: `działa ${item.running} z ${item.containers.length}` })), add);
+  }));
+}
+
+function renderStack(stack) {
+  const { name, url, containers, running, total } = stack;
+  const key = `stack:${name}`;
+  const working = busy.get(key);
+  const stateClass = running === 0 ? "" : running < total ? "failing" : "running";
+  const button = (action, label, handler, disabled) => {
+    const node = el("button", { type: "button", textContent: label, onclick: () => { if (!isLocked(node)) handler(); } });
+    lock(node, Boolean(working) || Boolean(disabled));
+    node.dataset.focusKey = `${key}:${action}`;
+    node.setAttribute("aria-label", `${label}: zestaw ${name}`);
+    return node;
+  };
+  const link = el("a", { className: "button", href: url, target: "_blank", rel: "noopener noreferrer", textContent: "Otwórz WWW" });
+  link.setAttribute("aria-label", `Otwórz WWW: ${name} (nowa karta)`);
+  return el("li", { className: "service" },
+    el("div", {}, el("strong", { textContent: name }),
+      el("span", { className: `state ${stateClass}`, textContent: working ? BUSY_LABELS[working] : running === 0 ? "Zatrzymany" : `Działa ${running} z ${total}` })),
+    el("div", { className: "detail" },
+      ...containers.map((item) => el("div", { className: "mono", textContent: `${item.name}${item.finished ? " (zakończone)" : item.state === "running" ? "" : ` (${STATE_LABELS[item.state] || item.state})`}` })),
+      el("div", { className: "usage", textContent: stackUsage(stack) })),
+    el("div", { className: "actions" },
+      url ? link : "",
+      running ? button("stop", "Stop", () => { if (confirm(`Zatrzymać cały zestaw ${name}?`)) actStack(name, "stop"); }) : button("start", "Start", () => actStack(name, "start")),
+      button("restart", "Restart", () => actStack(name, "restart"), !running),
+      button("logs", "Logi", () => openLogs(name, "stacks")),
+      button("unadopt", "Ukryj", () => { if (confirm(`Ukryć zestaw ${name} w panelu? Będzie działał dalej.`)) actStack(name, "unadopt"); })));
+}
+
+async function actStack(name, action) {
+  const key = `stack:${name}`;
+  if (busy.has(key)) return;
+  if (action !== "unadopt") busy.set(key, action);
+  notify(BUSY_LABELS[action] ? `${name}: ${BUSY_LABELS[action]}` : "");
+  render();
+  try {
+    const { healthy, output } = await api(`stacks/${name}/${action}`, "POST");
+    notify(healthy ? lastInfo(output) : `Zestaw ${name} nie działa w pełni.\n${output}`, !healthy);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    busy.delete(key);
+    refresh();
+  }
+}
+
+let adoptTarget = "";
+
+function openAdopt({ name, containers }) {
+  adoptTarget = name;
+  $("adopt-form").reset();
+  $("adopt-title").textContent = `Dodaj do panelu: ${name}`;
+  $("adopt-containers").textContent = `Kontenery: ${containers.join(", ")}`;
+  $("adopt-error").textContent = "";
+  $("adopt-dialog").showModal();
+}
+
+async function saveAdopt(event) {
+  event.preventDefault();
+  if (isLocked($("adopt-save"))) return;
+  $("adopt-error").textContent = "";
+  lock($("adopt-save"), true);
+  try {
+    notify(lastInfo((await api(`stacks/${adoptTarget}/adopt`, "POST", { url: $("adopt-url").value.trim() })).output));
+    await refresh();
+    $("adopt-dialog").close();
+  } catch (error) {
+    $("adopt-error").textContent = error.message;
+  } finally {
+    lock($("adopt-save"), false);
+  }
 }
 
 // Rzadsze czynności są pod „Więcej”, żeby wiersz pozostał czytelny.
@@ -1330,7 +1430,7 @@ function showView(moveFocus = false) {
 
 async function loadLogs() {
   try {
-    const { text } = await api(`services/${logsName}/logs`);
+    const { text } = await api(`${logsKind}/${logsName}/logs`);
     $("logs-text").textContent = text || "Brak wpisów.";
     $("logs-text").scrollTop = $("logs-text").scrollHeight;
   } catch (error) {
@@ -1338,8 +1438,9 @@ async function loadLogs() {
   }
 }
 
-function openLogs(name) {
+function openLogs(name, kind = "services") {
   logsName = name;
+  logsKind = kind;
   $("logs-title").textContent = `Logi: ${name}`;
   $("logs-text").textContent = "Wczytuję…";
   $("logs-dialog").showModal();
@@ -1388,6 +1489,7 @@ $("update-form").onsubmit = (event) => {
   runUpdate("update", { image: $("update-image").value.trim(), backup: $("update-backup").checked });
 };
 $("update-rollback").onclick = () => runUpdate("rollback");
+$("adopt-form").onsubmit = saveAdopt;
 $("limits-form").onsubmit = saveLimits;
 $("confirm-form").onsubmit = runConfirmed;
 $("backup-all").onclick = backupAll;

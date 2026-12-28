@@ -2,7 +2,7 @@
 # Testy na atrapach (bez Dockera, HAProxy i roota): bash tests/run.sh [część...]
 # Części nie zależą od siebie i działają równolegle, każda we własnym katalogu.
 set -uo pipefail
-PARTS=(nginx webports core recovery frontend container networks tls ports firewall volumes links cfaccounts internal limits notify update users backup cloudflare access paneltunnel panel operations account)
+PARTS=(nginx webports core recovery frontend container networks tls ports firewall volumes links cfaccounts stacks internal limits notify update users backup cloudflare access paneltunnel panel operations account)
 
 if [[ "${1:-}" != "--part" ]]; then
   [[ $# -eq 0 ]] || PARTS=("$@")
@@ -508,7 +508,17 @@ check "bez certyfikatu w nginx" fails grep -q ssl_certificate "$B"
 check "adres klienta z proxy_protocol" grep -q 'real_ip_header proxy_protocol' "$B"
 check "HAProxy tylko przeładowany" test "$(grep -c 'systemctl reload haproxy' "$STUB_STATE/calls")" -ge 1 -a "$(grep -c 'systemctl restart haproxy' "$STUB_STATE/calls")" -eq 0
 check "haproxy.cfg bez zmian" grep -q "a.pem crt $ROOT/certs/ alpn" "$HAPROXY_CFG"
-check "Cloudflare za proxy_protocol odrzucone" fails ds -n bbb --cloudflare
+check "Cloudflare za proxy_protocol" ds -n bbb --cloudflare
+O="$NGINX_CONFD/docker-service-00-common.conf"
+check "zaufane tylko adresy Cloudflare" grep -q '^    173.245.48.0/20 1;$' "$O"
+check "adres klienta z nagłówka" test "$(grep -c 'X-Real-IP $docker_service_client;' "$B")" -eq 1
+check "bez drugiego real_ip_header w bloku HTTPS" test "$(sed -n '/proxy_protocol;/,$p' "$B" | grep -c real_ip_header)" -eq 1
+check "Cloudflare bez certyfikatu" ds -n cfb -i nginx -m subdomain -d cfb.example.com -p 80 --cloudflare
+check "ruch HTTPS nie trafi do obcej strony" grep -q 'listen 127.0.0.1:81 proxy_protocol;' "$NGINX_CONFD/docker-service-cfb.conf"
+check "usunięcie" ds --remove cfb --yes
+check "inna usługa zachowuje listę" ds -n web
+check "nadal zaufane" grep -q '173.245.48.0/20 1;' "$O"
+ds -n bbb --no-cloudflare
 cp "$HAPROXY_CFG" "$ROOT/dobry.cfg"; sed -i.bak "s# crt $ROOT/certs/##" "$HAPROXY_CFG"
 ds --check; check "alert po nadpisaniu haproxy.cfg" grep -q 'przestał czytać certyfikaty dks' "$OUT"
 cp "$ROOT/dobry.cfg" "$HAPROXY_CFG"
@@ -629,6 +639,40 @@ check "komunikat" grep -q 'Tunel należy do innego konta' "$OUT"
 check "działający rekord nietknięty" grep -q '"A 203.0.113.9 a.example.net' "$CF"
 check "usunięcie" ds --remove aa --yes
 check "rekord usunięty" fails grep -q 'a.example.net' "$CF"
+}
+
+test_stacks() {
+C="$STUB_STATE/containers"; mkdir -p "$C"
+for n in crm crm-db crm-migrate; do echo running >"$C/$n"; echo crm >"$STUB_STATE/project-$n"; done
+echo exited >"$C/crm-migrate"; echo no >"$STUB_STATE/policy-crm-migrate"
+echo running >"$C/office"; echo exited >"$C/stary"
+ds -n app -i nginx -m internal
+check "wykrywanie" ds --discover --porcelain
+check "zestaw i kontenery, bez usług dks" test "$(tr '\t\n' '= ' <"$OUT")" = "container=office=1 container=stary=1 project=crm=3 "
+: >"$STUB_STATE/calls"
+check "dodanie zestawu" ds --adopt crm --url https://crm.example.com
+check "dodanie kontenera" ds --adopt office
+check "nic nie zatrzymano ani nie odtworzono" fails grep -Eq 'docker (compose .*(up|stop|restart|start|down)|stop|start|restart|rm)' "$STUB_STATE/calls"
+check "nieistniejący odrzucony" fails ds --adopt brak
+check "usługa dks odrzucona" fails ds --adopt app
+check "zły adres odrzucony" fails ds --adopt crm --url 'javascript:alert(1)'
+check "adres zachowany" grep -qx 'URL=https://crm.example.com' "$STACKS_DIR/crm.conf"
+check "na liście" ds --list; check "z oznaczeniem" grep -Eq '^crm +running +https://crm.example.com +\(zestaw\)' "$OUT"
+check "zakończona migracja nie jest awarią" ds --check; check "spokój" grep -q 'Wszystko działa' "$OUT"
+echo exited >"$C/crm-db"; ds --check
+check "alert o kontenerze zestawu" grep -q 'Zestaw crm: kontener crm-db nie działa' "$OUT"
+echo running >"$C/crm-db"
+check "zatrzymanie zestawu" ds --stop crm
+check "wszystkie kontenery stoją" test "$(cat "$C/crm" "$C/crm-db" | sort -u)" = exited
+check "celowe zatrzymanie bez alertu" ds --check; check "nadal spokój" grep -q 'Wszystko działa' "$OUT"
+check "start zestawu" ds --start crm
+check "działa" test "$(cat "$C/crm" "$C/crm-db" | sort -u)" = running
+check "restart kontenera" ds --restart office
+check "zatrzymany przed dodaniem nie alarmuje" ds --adopt stary; ds --check; check "cisza" grep -q 'Wszystko działa' "$OUT"
+check "ukrycie" ds --unadopt crm
+check "zestaw działa dalej" grep -q running "$C/crm"
+check "usunięcie zestawu przez --remove niemożliwe" fails ds --remove office --yes
+check "nadal działa" grep -q running "$C/office"
 }
 
 test_access() { python3 -B "$TESTS/access_test.py" || FAILED=1; }

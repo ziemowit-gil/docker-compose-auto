@@ -203,6 +203,24 @@ try:
         check("wyłączenie alertów", call("POST", "notifications", {"webhook": None, "email": None})[0] == 200
               and not (ROOT / "notify.json").exists())
 
+        state = ROOT / "state"
+        for name, status in (("crm", "running"), ("crm-db", "running"), ("crm-migrate", "exited"), ("office", "running")):
+            (state / "containers" / name).write_text(status)
+            if name != "office":
+                (state / f"project-{name}").write_text("crm")
+        (state / "policy-crm-migrate").write_text("no")
+        found = call("GET", "stacks")[1]
+        check("znalezione zestawy", [item["name"] for item in found["found"]] == ["crm", "office"] and not found["adopted"], found)
+        check("dodanie zestawu", call("POST", "stacks/crm/adopt", {"url": "https://crm.example.com"})[0] == 200)
+        check("zły adres", call("POST", "stacks/office/adopt", {"url": "javascript:x"})[0] == 422)
+        crm = call("GET", "stacks")[1]["adopted"][0]
+        check("migracja nie liczy się do stanu", (crm["running"], crm["total"], crm["url"]) == (2, 2, "https://crm.example.com"), crm)
+        check("logi zestawu", "log z crm-db" in call("GET", "stacks/crm/logs")[1]["text"])
+        check("logi nieznanego zestawu", call("GET", "stacks/office/logs")[0] == 404)
+        check("zatrzymanie", call("POST", "stacks/crm/stop")[0] == 200 and call("GET", "stacks")[1]["adopted"][0]["running"] == 0)
+        check("start", call("POST", "stacks/crm/start")[1]["healthy"])
+        check("ukrycie", call("POST", "stacks/crm/unadopt")[0] == 200 and not call("GET", "stacks")[1]["adopted"])
+
         check("konta", call("GET", "docker-users")[1]["users"] == [{"name": "ania", "member": False}, {"name": "jan", "member": False}])
         check("dostęp bez potwierdzenia odrzucony", call("POST", "docker-users", {"name": "ania", "member": True})[0] == 400)
         check("dostęp", call("POST", "docker-users", {"name": "ania", "member": True, "confirm": "ania"})[0] == 200)
