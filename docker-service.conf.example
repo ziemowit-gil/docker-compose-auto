@@ -1,0 +1,31 @@
+# Skopiuj do /etc/docker-service.conf (root, 644). Plik jest wczytywany przez Bash.
+# Odkomentuj tylko to, co różni się od wartości domyślnych.
+
+# --- HAProxy ---
+# HAPROXY_RUNTIME=host                       # host (systemd) albo container
+# HAPROXY_CFG=/etc/haproxy/haproxy.cfg       # ścieżka na hoście
+# HAPROXY_CONFD=/etc/haproxy/conf.d          # ścieżka na hoście
+# HAPROXY_FRONTEND=                          # nazwa istniejącego frontendu HTTP, np. https_in
+# BIND_ADDR='*'
+# HTTP_PORT=80
+# HTTPS_PORT=443
+
+# --- TLS/SSL (tylko gdy HAPROXY_FRONTEND jest puste) ---
+# HAPROXY_TLS_CERT=/etc/haproxy/certs/       # PEM: certyfikat + klucz, albo katalog
+
+# --- HAProxy w kontenerze ---
+# HAPROXY_CONTAINER=haproxy
+# HAPROXY_CONTAINER_CFG=/usr/local/etc/haproxy/haproxy.cfg
+# HAPROXY_CONTAINER_CONFD=/usr/local/etc/haproxy/conf.d
+
+# --- Pozostałe ---
+# BASE_DIR=/opt                              # po zmianie ustaw też BASE_DIR w /etc/docker-panel/panel.env
+# DOCKER_NETWORK=haproxy_net
+# CLOUDFLARE_ORIGIN_IP=                      # publiczne IPv4 serwera, gdy wykrywanie się myli
+# SUBNET_POOL=10.210.0.0/16                  # pula podsieci grup, zawsze /16
+# ALIAS_SCOPE=system                         # system albo user
+
+# Kopie danych usług
+# SERVICE_BACKUP_DIR=/var/backups/docker-service-data
+# SERVICE_BACKUP_KEEP=7
+# SERVICE_BACKUP_REMOTE=kopie@backup.example.com:/kopie

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Atrapa: stan kontenerów to pliki $STUB_STATE/containers/<nazwa>.
+C="$STUB_STATE/containers"; mkdir -p "$C"
+echo "docker $*" >>"$STUB_STATE/calls"
+case "$1" in
+  info) exit 0 ;;
+  network) exec "$(dirname "$0")/docker-network" "${@:2}" ;;
+  run) # certbot: certonly tworzy pliki, renew zmienia je, delete usuwa
+    le="$(sed -n 's/.*-v \([^ ]*\):\/etc\/letsencrypt .*/\1/p' <<<"$*")"
+    if [[ "$*" == *htpasswd* ]]; then echo 'docker:$2y$05$atrapa'; exit 0; fi
+    [[ ! -f "$STUB_STATE/fail-certbot" ]] || exit 1
+    dom="$(sed -n 's/.*--cert-name \([^ ]*\).*/\1/p' <<<"$*")"
+    case "$*" in
+      *certonly*) mkdir -p "$le/live/$dom"; echo CERT1 >"$le/live/$dom/fullchain.pem"; echo KEY >"$le/live/$dom/privkey.pem" ;;
+      *renew*) if [[ -f "$STUB_STATE/renew-new" ]]; then for d in "$le"/live/*/; do echo CERT2 >"$d/fullchain.pem"; done; fi ;;
+      *delete*) rm -r "$le/live/$dom" ;;
+    esac ;;
+  image) if [[ $3 == -f && $4 == *.Id* ]]; then cat "$STUB_STATE/image-id" 2>/dev/null || echo sha-1
+    elif [[ $3 == -f ]]; then
+      case "$5" in postgres*) echo /var/lib/postgresql/data ;; ghost*) echo /var/lib/ghost/content ;;
+        multi*) printf '/a/data\n/b/data\n/zla sciezka\n' ;; esac
+    elif [[ $2 == rm ]]; then rm -f "$STUB_STATE/tag-${3#*:}"
+    elif [[ $3 == docker-service-rollback:* ]]; then [[ -f "$STUB_STATE/tag-${3#*:}" ]]
+    fi ;;
+  tag) echo "$2" >"$STUB_STATE/tag-${3#*:}" ;;
+  pull) [[ ! -f "$STUB_STATE/fail-pull" ]] ;;
+  container)
+    shift 2; fmt=""
+    if [[ $1 == -f ]]; then fmt=$2; shift 2; fi
+    [[ -f "$C/$1" ]] || exit 1
+    if [[ "$fmt" == *OOMKilled* ]]; then
+      st() { cat "$STUB_STATE/$1-$n" 2>/dev/null || echo "$2"; }; n=$1
+      echo "$(cat "$C/$n")|$(st restarts 0)|$(st oom false)|$(st health "")"; exit 0
+    fi
+    if [[ "$fmt" == *State.Status* && "$(cat "$STUB_STATE/run-$1" 2>/dev/null)" == sha-zly ]]; then echo restarting; exit 0; fi
+    case "$fmt" in *.Image*) cat "$STUB_STATE/run-$1" 2>/dev/null || echo sha-1 ;; *Cmd*) echo '["haproxy","-f","/usr/local/etc/haproxy/conf.d"]' ;; *Status*) cat "$C/$1" ;; *RestartCount*) cat "$STUB_STATE/restarts-$1" 2>/dev/null || echo 0 ;; *project*) echo "$1" ;; esac ;;
+  port) grep -qx "$3" "$STUB_STATE/published" 2>/dev/null ;;
+  exec) if [[ $2 == haproxy ]]; then shift 2; exec "$@"; fi; [[ ! -f "$STUB_STATE/no-bash" ]] ;;
+  stats) for f in "$C"/*; do [[ "$(cat "$f")" != running ]] || printf '%s\t%s\t%s\n' "${f##*/}" "1.25%" "48.5MiB / 512MiB"; done ;;
+  logs) echo "przykładowy log kontenera" ;;
+  ps) for f in "$C"/*; do [[ -f $f ]] && printf '%s\t%s\tUp 2 minutes\n' "${f##*/}" "$(cat "$f")"; done; exit 0 ;;
+  compose)
+    shift; name=""; file=""
+    while [[ $1 == -* ]]; do case $1 in -p) name=$2 ;; -f) file=$2 ;; esac; shift 2; done
+    if [[ "$*" == "up -d cloudflared" ]]; then echo running >"$C/cloudflared"; exit 0; fi
+    if [[ "$*" == "rm -sf cloudflared" ]]; then rm -f "$C/cloudflared"; exit 0; fi
+    if [[ "$*" == "up -d haproxy" ]]; then
+      if [[ -f "$STUB_STATE/fail-haproxy-up" && -f compose.override.yaml ]] && grep -q "$(cat "$STUB_STATE/fail-haproxy-up")" compose.override.yaml; then
+        echo exited >"$C/haproxy"; exit 1
+      fi
+      sed -n 's/.*- "\([0-9]*\):.*/\1\/tcp/p' compose.override.yaml 2>/dev/null >"$STUB_STATE/published"
+      echo running >"$C/haproxy"; exit 0
+    fi
+    case "$1" in
+      version) ;;
+      config) ! grep -q INVALID "$(dirname "$file")/.env" ;;
+      up) [[ ! -f "$STUB_STATE/fail-up" ]] || { echo "pull error" >&2; exit 1; }
+        if grep -q 'image: "docker-service-rollback' "$file"; then cat "$STUB_STATE/tag-$name"; else cat "$STUB_STATE/image-id" 2>/dev/null || echo sha-1; fi >"$STUB_STATE/run-$name"; echo running >"$C/$name" ;;
+      restart|start) echo running >"$C/$name" ;;
+      stop) echo exited >"$C/$name" ;;
+      down) rm -f "$C/$name" ;;
+    esac ;;
+esac

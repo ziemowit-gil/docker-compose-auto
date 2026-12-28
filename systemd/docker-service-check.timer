@@ -1,0 +1,9 @@
+[Unit]
+Description=Sprawdzanie usług docker-service co 2 minuty
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

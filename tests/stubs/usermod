@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+G="$STUB_STATE/group-docker"; old="$(cat "$G" 2>/dev/null)"; echo "${old:+$old,}$3" >"$G"

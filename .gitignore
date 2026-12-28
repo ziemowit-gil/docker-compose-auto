@@ -1,0 +1,7 @@
+tests/.demo/
+__pycache__/
+.DS_Store
+.env
+*.env
+*.token
+*.pem

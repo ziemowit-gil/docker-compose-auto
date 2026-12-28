@@ -1,0 +1,15 @@
+[Unit]
+Description=Panel WWW docker-service
+After=docker.service
+Requires=docker.service
+
+[Service]
+# Panel działa jako root, bo steruje Dockerem i /opt. Nasłuchuje tylko na 127.0.0.1.
+ExecStart=/usr/bin/python3 /usr/local/lib/docker-panel/server.py
+Environment=HOME=/root
+EnvironmentFile=-/etc/docker-panel/panel.env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

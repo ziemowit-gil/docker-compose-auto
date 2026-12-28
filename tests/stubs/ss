@@ -1,0 +1,4 @@
+#!/bin/sh
+[ "$1" = -Hltnp ] || exit 0
+echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+echo 'LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=1,fd=4))'

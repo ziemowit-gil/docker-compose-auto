@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Atrapa sieci: $STUB_STATE/nets/<nazwa> zawiera "grupa|zachowaj|podsieć"
+N="$STUB_STATE/nets"; mkdir -p "$N"
+case "$1" in
+  ls) ls "$N" ;;
+  connect|disconnect) [[ ! -f "$STUB_STATE/fail-connect" || $1 == disconnect ]] ;;
+  rm) rm "$N/$2" ;;
+  inspect)
+    if [[ $2 == -f ]]; then
+      [[ -f "$N/$4" ]] || exit 1
+      IFS='|' read -r g k s _ <"$N/$4"; echo "$g|$k|$s |"
+    elif [[ $# -eq 2 ]]; then [[ -f "$N/$2" ]]
+    else
+      shift; sep="["
+      for n in "$@"; do
+        IFS='|' read -r g k s l <"$N/$n"
+        label="group\":\"$g"; [[ -z "$l" ]] || label="link\":\"$l"
+        printf '%s{"Name":"%s","Labels":{"docker-service.%s"},"IPAM":{"Config":[{"Subnet":"%s"}]}}' "$sep" "$n" "$label" "$s"; sep=","
+      done; echo "]"
+    fi ;;
+  create)
+    shift; g="" k="" s="172.18.0.0/16"
+    l=""
+    while [[ $# -gt 1 ]]; do
+      case "$2" in docker-service.group=*) g=${2#*=} ;; docker-service.keep=*) k=1 ;; docker-service.link=*) l=${2#*=} ;; esac
+      [[ $1 != --subnet ]] || s=$2
+      shift 2
+    done
+    if grep -qF "|$s" "$N"/* 2>/dev/null; then echo "Error: Pool overlaps with other one on this address space" >&2; exit 1; fi
+    echo "$g|$k|$s|$l" >"$N/$1" ;;
+esac

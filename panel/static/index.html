@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Panel Docker</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/qr.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="login" class="login" hidden>
+    <form id="login-form">
+      <h1 class="brand"><img src="/logo.svg" alt="" width="28" height="28"> Panel Docker</h1>
+      <div id="setup-fields" class="field" hidden>
+        <p>Załóż konto administratora panelu.</p>
+        <label for="token">Token z serwera</label>
+        <input id="token" type="password" autocomplete="off">
+        <p class="hint">Odczytasz go poleceniem <code>sudo cat /etc/docker-panel/token</code>. Po założeniu konta przestanie działać.</p>
+      </div>
+      <label for="username">Login</label>
+      <input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <label for="password">Hasło</label>
+      <input id="password" type="password" required>
+      <div id="repeat-field" class="field" hidden>
+        <p class="hint">Co najmniej 12 znaków.</p>
+        <label for="repeat">Powtórz hasło</label>
+        <input id="repeat" type="password" autocomplete="new-password">
+      </div>
+      <div id="code-field" class="field" hidden>
+        <label for="login-code">Kod z aplikacji lub kod zapasowy</label>
+        <input id="login-code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false">
+      </div>
+      <p id="login-error" class="error" role="alert"></p>
+      <button id="login-submit" class="primary"></button>
+    </form>
+  </main>
+
+  <div id="app" hidden>
+    <a class="skip" href="#tresc">Przejdź do treści</a>
+    <header>
+      <h1 class="brand"><img src="/logo.svg" alt="" width="28" height="28"> Panel Docker</h1>
+      <nav aria-label="Widoki panelu">
+        <a href="#uslugi">Usługi</a>
+        <a href="#kopie">Kopie</a>
+        <a href="#sieci">Sieci</a>
+        <a href="#porty">Porty</a>
+        <a href="#rejestr">Rejestr</a>
+        <a href="#cloudflare">Cloudflare</a>
+        <a href="#alerty">Alerty</a>
+        <a href="#dostep">Dostęp</a>
+        <a href="#konto">Konto</a>
+      </nav>
+      <button id="logout">Wyloguj</button>
+    </header>
+    <main id="tresc" tabindex="-1">
+      <p id="notice" class="notice" role="status"></p>
+      <section data-view="uslugi" aria-labelledby="services-title">
+      <div class="section-head">
+        <h2 id="services-title" tabindex="-1">Usługi <span id="summary" class="count"></span></h2>
+        <button type="button" id="create-open" class="primary">Nowa usługa</button>
+      </div>
+      <p id="host-usage" class="hint spaced-below"></p>
+      <ul id="services" class="list" role="list"></ul>
+      <p id="empty" hidden>Nie ma jeszcze usług.</p>
+      </section>
+
+      <section data-view="kopie" aria-labelledby="backups-title" hidden>
+        <div class="section-head">
+          <h2 id="backups-title" tabindex="-1">Kopie zapasowe</h2>
+          <button type="button" id="backup-all">Zrób kopię wszystkich</button>
+        </div>
+        <p id="backups-hint" class="hint spaced-below"></p>
+        <ul id="backups" class="list" role="list"></ul>
+        <p id="backups-empty" hidden>Nie ma jeszcze usług ani kopii.</p>
+      </section>
+
+      <section data-view="cloudflare" aria-labelledby="cloudflare-title" hidden>
+        <div class="section-head"><h2 id="cloudflare-title" tabindex="-1">Cloudflare</h2></div>
+        <div class="cards">
+          <form id="cf-api" class="card stack">
+            <h3>Token API</h3>
+            <p id="cf-api-status"></p>
+            <p class="hint">Z tokenem panel sam ustawia DNS usług idących przez Cloudflare. Token utworzysz w Cloudflare z uprawnieniem Zone: DNS: Edit, a do tunelu także Account: Cloudflare Tunnel: Edit.</p>
+            <div class="field">
+              <label for="cf-api-token">Nowy token API</label>
+              <input id="cf-api-token" type="password" autocomplete="off" required>
+            </div>
+            <p id="cf-api-error" class="error" role="alert"></p>
+            <div class="dialog-actions start">
+              <button id="cf-api-save" class="primary">Sprawdź i zapisz</button>
+              <button type="button" id="cf-api-remove">Usuń token</button>
+            </div>
+          </form>
+
+          <form id="cf-tunnel" class="card stack">
+            <h3>Tunel</h3>
+            <p id="cf-tunnel-status"></p>
+            <div id="cf-tunnel-body" class="stack">
+              <p class="hint">Tunel działa bez otwartych portów 80 i 443. Token skopiujesz z ustawień tunelu w Cloudflare.</p>
+              <div class="field">
+                <label for="cf-tunnel-token">Nowy token tunelu</label>
+                <input id="cf-tunnel-token" type="password" autocomplete="off" required>
+              </div>
+              <p id="cf-tunnel-error" class="error" role="alert"></p>
+              <div class="dialog-actions start">
+                <button id="cf-tunnel-save" class="primary">Zapisz token</button>
+                <button type="button" id="cf-tunnel-switch"></button>
+                <button type="button" id="cf-tunnel-remove">Usuń token</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="section-head spaced"><h3 id="cf-services-title">Usługi przez Cloudflare</h3></div>
+        <ul id="cf-services" class="list" role="list" aria-labelledby="cf-services-title"></ul>
+        <p id="cf-services-empty" hidden>Żadna usługa nie ma domeny.</p>
+      </section>
+
+      <section data-view="alerty" aria-labelledby="alerts-title" hidden>
+        <div class="section-head">
+          <h2 id="alerts-title" tabindex="-1">Alerty</h2>
+          <button type="button" id="alerts-test">Wyślij wiadomość próbną</button>
+        </div>
+        <p id="alerts-status" class="spaced-below"></p>
+        <ul id="alerts-problems" class="plain spaced-below" role="list"></ul>
+        <div class="cards">
+          <form id="webhook-form" class="card stack">
+            <h3>Komunikator</h3>
+            <p id="webhook-status"></p>
+            <div class="field">
+              <label for="webhook-type">Rodzaj</label>
+              <select id="webhook-type">
+                <option value="ntfy">ntfy (powiadomienia na telefon)</option>
+                <option value="slack">Slack</option>
+                <option value="discord">Discord</option>
+                <option value="json">Inny (JSON)</option>
+              </select>
+              <label for="webhook-url">Adres webhooka</label>
+              <input id="webhook-url" type="url" required autocomplete="off" spellcheck="false" placeholder="https://">
+              <p class="hint">Kto zna ten adres, może wysyłać wiadomości na kanał, a w ntfy także je czytać. Wybierz w ntfy trudną do odgadnięcia nazwę tematu.</p>
+            </div>
+            <p id="webhook-error" class="error" role="alert"></p>
+            <div class="dialog-actions start">
+              <button id="webhook-save" class="primary">Zapisz</button>
+              <button type="button" id="webhook-remove">Wyłącz</button>
+            </div>
+          </form>
+
+          <form id="email-form" class="card stack">
+            <h3>E-mail</h3>
+            <p id="email-status"></p>
+            <div class="columns">
+              <div class="field"><label for="email-host">Serwer SMTP</label><input id="email-host" required autocomplete="off" spellcheck="false" placeholder="smtp.example.com"></div>
+              <div class="field"><label for="email-port">Port</label><input id="email-port" type="number" min="1" max="65535" value="587" required></div>
+            </div>
+            <div class="field">
+              <label for="email-security">Szyfrowanie</label>
+              <select id="email-security"><option value="starttls">STARTTLS (zwykle port 587)</option><option value="ssl">SSL/TLS (zwykle port 465)</option></select>
+            </div>
+            <div class="columns">
+              <div class="field"><label for="email-user">Login</label><input id="email-user" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+              <div class="field"><label for="email-password">Hasło</label><input id="email-password" type="password" autocomplete="new-password" aria-describedby="email-password-hint"></div>
+            </div>
+            <p id="email-password-hint" class="hint">Puste pole zostawia zapisane hasło. Najlepiej użyj osobnego hasła do aplikacji.</p>
+            <div class="columns">
+              <div class="field"><label for="email-from">Nadawca</label><input id="email-from" type="email" required autocomplete="off"></div>
+              <div class="field"><label for="email-to">Odbiorcy (po przecinku)</label><input id="email-to" type="email" multiple required autocomplete="off"></div>
+            </div>
+            <p id="email-error" class="error" role="alert"></p>
+            <div class="dialog-actions start">
+              <button id="email-save" class="primary">Zapisz</button>
+              <button type="button" id="email-remove">Wyłącz</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section data-view="dostep" aria-labelledby="users-title" hidden>
+        <div class="section-head"><h2 id="users-title" tabindex="-1">Dostęp do Dockera na serwerze</h2></div>
+        <p class="hint spaced-below">Konta z grupy docker używają poleceń Dockera i aliasów bez sudo. <strong>W praktyce daje to uprawnienia roota.</strong> Nie są to konta do tego panelu.</p>
+        <ul id="users" class="list" role="list"></ul>
+        <p id="users-empty" hidden>Na serwerze nie ma zwykłych kont.</p>
+      </section>
+
+      <section data-view="sieci" aria-labelledby="networks-title" hidden>
+        <div class="section-head">
+          <h2 id="networks-title" tabindex="-1">Sieci</h2>
+          <button type="button" id="network-add">Nowa sieć</button>
+        </div>
+        <ul id="networks" class="list" role="list"></ul>
+
+        <div class="section-head spaced">
+          <h2 id="links-title" tabindex="-1">Powiązania usług</h2>
+          <button type="button" id="link-add">Nowe powiązanie</button>
+        </div>
+        <p class="hint spaced-below">Powiązane usługi mają wspólną sieć i łączą się po nazwach, także między grupami.</p>
+        <ul id="links" class="list" role="list"></ul>
+        <p id="links-empty" hidden>Nie ma jeszcze powiązań.</p>
+      </section>
+
+      <section data-view="porty" aria-labelledby="ports-title" hidden>
+        <div class="section-head">
+          <h2 id="ports-title" tabindex="-1">Zajęte porty</h2>
+          <button type="button" id="ports-refresh">Odśwież</button>
+        </div>
+        <ul id="ports" class="list" role="list"></ul>
+      </section>
+
+      <section data-view="rejestr" aria-labelledby="registry-title" hidden>
+        <div class="section-head">
+          <h2 id="registry-title" tabindex="-1">Rejestr obrazów</h2>
+          <button type="button" id="registry-refresh">Odśwież</button>
+        </div>
+        <form id="registry-setup" class="card stack" hidden>
+          <p>Własny rejestr przechowuje obrazy Docker na tym serwerze. Dostęp chroni hasło i HTTPS.</p>
+          <div class="field">
+            <label for="registry-domain">Domena rejestru</label>
+            <input id="registry-domain" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. registry.example.com">
+            <p class="hint">Domena musi już wskazywać na ten serwer, żeby dostać certyfikat.</p>
+          </div>
+          <p id="registry-setup-error" class="error" role="alert"></p>
+          <div class="dialog-actions"><button id="registry-create" class="primary">Uruchom rejestr</button></div>
+        </form>
+        <div id="registry-content" hidden>
+          <div class="card stack">
+            <p>Zaloguj się na komputerze, z którego wysyłasz obrazy:</p>
+            <pre id="registry-commands" tabindex="0" role="region" aria-label="Polecenia rejestru"></pre>
+            <div class="secret">
+              <span>Hasło: <code id="registry-password">••••••••</code></span>
+              <button type="button" id="registry-reveal">Pokaż</button>
+            </div>
+          </div>
+          <p id="registry-error" class="error" role="alert"></p>
+          <p id="registry-empty" hidden>Rejestr jest pusty. Wyślij pierwszy obraz poleceniami powyżej.</p>
+          <ul id="registry-list" class="list" role="list"></ul>
+          <div class="section-foot">
+            <button type="button" id="registry-gc">Zwolnij miejsce</button>
+            <p class="hint">Usunięte obrazy zajmują dysk do czasu czyszczenia. Rejestr na chwilę się wtedy zatrzyma.</p>
+          </div>
+        </div>
+      </section>
+
+      <section data-view="konto" aria-labelledby="account-title" hidden>
+        <div class="section-head"><h2 id="account-title" tabindex="-1">Konto <span id="account-name" class="count"></span></h2></div>
+        <div class="card stack">
+          <h3>Logowanie dwuskładnikowe</h3>
+          <p id="totp-status"></p>
+
+          <form id="totp-start" class="stack narrow" hidden>
+            <div class="field">
+              <label for="totp-password">Hasło do panelu</label>
+              <input id="totp-password" type="password" autocomplete="current-password" required>
+            </div>
+            <div><button class="primary">Włącz</button></div>
+          </form>
+
+          <form id="totp-enable" class="stack narrow" hidden>
+            <p>Zeskanuj kod w aplikacji, np. Google Authenticator lub 1Password.</p>
+            <canvas id="totp-qr" role="img" aria-label="Kod QR do aplikacji uwierzytelniającej"></canvas>
+            <p class="hint">Bez aparatu wpisz klucz ręcznie: <code id="totp-secret"></code></p>
+            <div class="field">
+              <label for="totp-code">Kod z aplikacji (6 cyfr)</label>
+              <input id="totp-code" inputmode="numeric" autocomplete="one-time-code" required>
+            </div>
+            <div><button class="primary">Potwierdź kod</button></div>
+          </form>
+
+          <div id="totp-recovery" class="stack narrow" hidden>
+            <p><strong>Zapisz kody zapasowe.</strong> Każdy działa raz, gdy nie masz telefonu. Nie pokażemy ich ponownie.</p>
+            <pre id="totp-codes" tabindex="0" role="region" aria-label="Kody zapasowe"></pre>
+            <div><button type="button" id="totp-saved" class="primary">Kody zapisane</button></div>
+          </div>
+
+          <form id="totp-disable" class="stack narrow" hidden>
+            <div class="field">
+              <label for="totp-off-password">Hasło do panelu</label>
+              <input id="totp-off-password" type="password" autocomplete="current-password" required>
+              <label for="totp-off-code">Kod z aplikacji lub kod zapasowy</label>
+              <input id="totp-off-code" autocomplete="one-time-code" autocapitalize="none" required>
+            </div>
+            <div><button class="danger">Wyłącz</button></div>
+          </form>
+          <p id="totp-error" class="error" role="alert"></p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="env-dialog" aria-labelledby="env-title">
+    <form id="env-form" class="stack">
+      <div class="dialog-head">
+        <h2 id="env-title"></h2>
+        <button type="button" id="env-view"></button>
+      </div>
+      <div id="env-table">
+        <div id="env-rows"></div>
+        <button type="button" id="env-add">Dodaj zmienną</button>
+      </div>
+      <div id="env-raw" hidden>
+        <label for="env-text">Plik .env</label>
+        <textarea id="env-text" rows="16" spellcheck="false" autocomplete="off"></textarea>
+      </div>
+      <p id="env-error" class="error" role="alert"></p>
+      <p class="hint">Zapis odtwarza kontener, więc usługa będzie przez chwilę niedostępna.</p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="env-save" class="primary">Zapisz i zastosuj</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="network-dialog" aria-labelledby="network-title">
+    <form id="network-form" class="stack">
+      <h2 id="network-title"></h2>
+      <div id="network-choice" class="field">
+        <label for="network-select">Sieć usługi</label>
+        <select id="network-select"></select>
+        <p class="hint">Usługi w tej samej sieci łączą się ze sobą po nazwach. Zmiana odtwarza kontener.</p>
+      </div>
+      <div id="network-new" class="field">
+        <label for="network-group">Nazwa grupy</label>
+        <input id="network-group" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. sklep">
+        <label for="network-subnet">Podsieć (opcjonalnie)</label>
+        <input id="network-subnet" autocomplete="off" spellcheck="false" placeholder="np. 10.50.1.0/24">
+        <p class="hint">Puste pole: pierwsza wolna podsieć z puli.</p>
+      </div>
+      <p id="network-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="network-save" class="primary"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="volumes-dialog" aria-labelledby="volumes-title">
+    <form id="volumes-form" class="stack">
+      <h2 id="volumes-title" tabindex="-1"></h2>
+      <ul id="volumes-list" class="list" role="list"></ul>
+      <p id="volumes-empty" hidden>Usługa nie ma podpiętych wolumenów.</p>
+      <div class="columns">
+        <div class="field">
+          <label for="volume-name">Nazwa nowego wolumenu</label>
+          <input id="volume-name" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. media">
+        </div>
+        <div class="field">
+          <label for="volume-path">Ścieżka w kontenerze</label>
+          <input id="volume-path" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. /srv/media">
+        </div>
+      </div>
+      <label class="choice"><input id="volume-readonly" type="checkbox"> Tylko do odczytu</label>
+      <p class="hint">Katalog powstanie w <code id="volume-directory"></code>. Zmiana odtwarza kontener, więc usługa będzie przez chwilę niedostępna. Jeśli obraz ma już pliki w tej ścieżce, pusty wolumen je zasłoni.</p>
+      <p id="volumes-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Zamknij</button>
+        <button id="volumes-save" class="primary">Utwórz wolumen i powiąż</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="compose-dialog" aria-labelledby="compose-title">
+    <form id="compose-form" class="stack">
+      <h2 id="compose-title"></h2>
+      <div class="field">
+        <label for="compose-volumes">Wolumeny (jeden w wierszu)</label>
+        <textarea id="compose-volumes" rows="5" spellcheck="false" autocomplete="off" aria-describedby="compose-hint"></textarea>
+        <p id="compose-hint" class="hint">Format: nazwa:/sciezka, z :ro na końcu dla odczytu. Usunięty wiersz odpina wolumen, a dane zostają na dysku.</p>
+      </div>
+      <div class="field">
+        <h3 id="compose-preview-title">Obecny plik compose.yaml</h3>
+        <pre id="compose-preview" class="preview" tabindex="0" role="region" aria-labelledby="compose-preview-title"></pre>
+        <p class="hint">Resztę pliku tworzy docker-service z ustawień usługi: sieci, portów i zmiennych.</p>
+      </div>
+      <p id="compose-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="compose-save" class="primary">Zapisz i odtwórz kontener</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="update-dialog" aria-labelledby="update-title">
+    <form id="update-form" class="stack">
+      <h2 id="update-title" tabindex="-1"></h2>
+      <div class="field">
+        <label for="update-image">Obraz i wersja</label>
+        <input id="update-image" required autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="update-hint">
+        <p id="update-hint" class="hint">Bez zmiany pobierze najnowszą wersję tego samego obrazu. Jeśli nowa wersja nie wstanie, wróci poprzednia.</p>
+      </div>
+      <label class="choice"><input id="update-backup" type="checkbox" checked> Najpierw zrób kopię zapasową</label>
+      <div id="update-previous" class="card stack">
+        <p>Poprzednia wersja: <code id="update-previous-image"></code></p>
+        <p class="hint">Powrót zmienia tylko obraz. Danych nie cofa, a po większej aktualizacji starsza wersja może ich nie odczytać. Wtedy przywróć też kopię.</p>
+        <div><button type="button" id="update-rollback">Wróć do poprzedniej wersji</button></div>
+      </div>
+      <p id="update-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="update-save" class="primary">Aktualizuj</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="limits-dialog" aria-labelledby="limits-title">
+    <form id="limits-form" class="stack">
+      <h2 id="limits-title" tabindex="-1"></h2>
+      <div class="columns">
+        <div class="field">
+          <label for="limits-memory">Pamięć w MB</label>
+          <input id="limits-memory" type="number" min="16" step="1" inputmode="numeric" aria-describedby="limits-hint">
+        </div>
+        <div class="field">
+          <label for="limits-cpus">Rdzenie procesora</label>
+          <input id="limits-cpus" type="number" min="0.01" step="0.01" inputmode="decimal" aria-describedby="limits-hint">
+        </div>
+      </div>
+      <p id="limits-hint" class="hint">Puste pole oznacza brak limitu. <span id="limits-current"></span> Gdy usłudze zabraknie pamięci, system ją zabije, więc zostaw zapas. Zmiana odtwarza kontener.</p>
+      <p id="limits-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="limits-save" class="primary">Zmień limity</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <form id="confirm-form" class="stack">
+      <h2 id="confirm-title" tabindex="-1"></h2>
+      <p id="confirm-text"></p>
+      <div class="field">
+        <label for="confirm-input" id="confirm-label"></label>
+        <input id="confirm-input" required autocomplete="off" autocapitalize="none" spellcheck="false">
+      </div>
+      <p id="confirm-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="confirm-save" class="danger"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="link-dialog" aria-labelledby="link-title">
+    <form id="link-form" class="stack">
+      <h2 id="link-title">Nowe powiązanie</h2>
+      <div class="columns">
+        <div class="field">
+          <label for="link-first">Usługa</label>
+          <select id="link-first" required></select>
+        </div>
+        <div class="field">
+          <label for="link-second">Łączy się z</label>
+          <select id="link-second" required></select>
+        </div>
+      </div>
+      <p class="hint">Połączenie działa w obie strony i nie przerywa pracy usług.</p>
+      <p id="link-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="link-save" class="primary">Powiąż</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="port-dialog" aria-labelledby="port-title">
+    <form id="port-form" class="stack">
+      <h2 id="port-title"></h2>
+      <label id="port-internal-only-field" class="choice"><input id="port-internal-only" type="checkbox"> Tylko wewnątrz, bez dostępu z zewnątrz</label>
+      <div id="port-external-field" class="field">
+        <label for="port-external">Port zewnętrzny</label>
+        <input id="port-external" type="number" min="1" max="65535" inputmode="numeric">
+        <p class="hint">Zmiana odtwarza HAProxy w kontenerze, więc wszystkie usługi będą przez chwilę niedostępne. Zapora ufw nie zmieni się sama.</p>
+      </div>
+      <div class="field">
+        <label for="port-internal">Port w kontenerze</label>
+        <input id="port-internal" type="number" min="1" max="65535" inputmode="numeric" required>
+        <p class="hint">Port, na którym nasłuchuje aplikacja w obrazie.</p>
+      </div>
+      <p id="port-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="port-save" class="primary">Zmień porty</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="create-dialog" aria-labelledby="create-title">
+    <form id="create-form" class="stack">
+      <h2 id="create-title">Nowa usługa</h2>
+      <div class="columns">
+        <div class="field">
+          <label for="create-name">Nazwa</label>
+          <input id="create-name" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. blog">
+        </div>
+        <div class="field">
+          <label for="create-image">Obraz Docker</label>
+          <input id="create-image" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. ghost:5" list="create-images">
+          <datalist id="create-images"></datalist>
+        </div>
+      </div>
+      <fieldset>
+        <legend>Dostęp z zewnątrz</legend>
+        <label class="choice"><input type="radio" name="create-mode" value="subdomain" checked> Przez domenę</label>
+        <label class="choice"><input type="radio" name="create-mode" value="port"> Przez osobny port</label>
+        <label class="choice"><input type="radio" name="create-mode" value="internal"> Tylko wewnątrz, bez dostępu z zewnątrz (np. baza danych)</label>
+      </fieldset>
+      <div class="columns">
+        <div id="create-domain-field" class="field">
+          <label for="create-domain">Domena</label>
+          <input id="create-domain" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="np. blog.example.com">
+        </div>
+        <div id="create-external-field" class="field">
+          <label for="create-external">Port zewnętrzny</label>
+          <input id="create-external" type="number" min="1" max="65535" inputmode="numeric" placeholder="np. 5432">
+        </div>
+        <div id="create-port-field" class="field">
+          <label for="create-port">Port w kontenerze</label>
+          <input id="create-port" type="number" min="1" max="65535" inputmode="numeric" required placeholder="np. 2368">
+        </div>
+      </div>
+      <div id="create-web-options">
+        <label class="choice"><input id="create-tls" type="checkbox"> Certyfikat HTTPS (Let's Encrypt)</label>
+        <label class="choice"><input id="create-cloudflare" type="checkbox"> Domena działa przez Cloudflare</label>
+      </div>
+      <div class="field">
+        <label for="create-group">Grupa sieci (opcjonalnie)</label>
+        <input id="create-group" list="create-groups" autocomplete="off" autocapitalize="none" spellcheck="false">
+        <datalist id="create-groups"></datalist>
+        <p class="hint">Puste pole: osobna sieć tylko dla tej usługi.</p>
+      </div>
+      <div class="field">
+        <label for="create-volumes">Wolumeny (jeden w wierszu)</label>
+        <textarea id="create-volumes" rows="2" spellcheck="false" placeholder="content:/var/lib/ghost/content"></textarea>
+        <p class="hint">Dane trafią do katalogów w /opt na serwerze. Puste pole: data:/data.</p>
+        <label class="choice"><input id="create-auto-volumes" type="checkbox"> Utwórz wolumeny automatycznie na podstawie obrazu</label>
+      </div>
+      <div class="field">
+        <label for="create-env">Zmienne środowiskowe (jedna w wierszu)</label>
+        <textarea id="create-env" rows="3" spellcheck="false" autocomplete="off" placeholder="NAZWA=wartość"></textarea>
+      </div>
+      <p id="create-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="create-save" class="primary">Utwórz usługę</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="remove-dialog" aria-labelledby="remove-title">
+    <form id="remove-form" class="stack">
+      <h2 id="remove-title"></h2>
+      <p>Kontener, wpis w HAProxy i alias znikną. Certyfikat z Let's Encrypt też.</p>
+      <fieldset>
+        <legend>Dane usługi (wolumeny i zmienne)</legend>
+        <label class="choice"><input type="radio" name="remove-data" value="keep" checked> Zostaw na serwerze</label>
+        <label class="choice"><input type="radio" name="remove-data" value="delete"> Usuń bezpowrotnie</label>
+      </fieldset>
+      <div class="field">
+        <label for="remove-confirm" id="remove-label"></label>
+        <input id="remove-confirm" required autocomplete="off" autocapitalize="none" spellcheck="false">
+      </div>
+      <p id="remove-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" data-close>Anuluj</button>
+        <button id="remove-save" class="danger">Usuń usługę</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="logs-dialog" aria-labelledby="logs-title">
+    <div class="dialog-head">
+      <h2 id="logs-title"></h2>
+      <button type="button" id="logs-refresh">Odśwież</button>
+    </div>
+    <pre id="logs-text" tabindex="0" role="region" aria-labelledby="logs-title"></pre>
+    <div class="dialog-actions"><button type="button" data-close>Zamknij</button></div>
+  </dialog>
+</body>
+</html>

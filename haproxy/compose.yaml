@@ -1,0 +1,67 @@
+# HAProxy dla docker-service. Instalacja: sudo ./install.sh --haproxy-container
+name: haproxy
+
+services:
+  haproxy:
+    image: haproxy:3.2-alpine
+    container_name: haproxy
+    restart: unless-stopped
+    # Obraz sam dodaje -W -db, dzięki czemu sygnał HUP przeładowuje konfigurację.
+    command: ["haproxy", "-f", "/usr/local/etc/haproxy/haproxy.cfg", "-f", "/usr/local/etc/haproxy/conf.d"]
+    ports:
+      - "80:80"
+      - "443:443"
+      # Porty usług w trybie port dopisuje docker-service w compose.override.yaml.
+      # Wpis tutaj ma pierwszeństwo, np. port dostępny tylko z tego serwera:
+      # - "127.0.0.1:5432:5432"
+    volumes:
+      # Cały katalog, bo edytory podmieniają pliki, a montowanie pojedynczego pliku by się zerwało.
+      - /etc/haproxy:/usr/local/etc/haproxy:ro
+    networks:
+      - proxy
+      - tunnel
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8404/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  # Podaje pliki, którymi certbot potwierdza domenę. Bez portów na zewnątrz.
+  acme:
+    image: nginx:alpine
+    container_name: haproxy-acme
+    restart: unless-stopped
+    volumes:
+      - /var/lib/docker-service/acme:/usr/share/nginx/html:ro
+    networks:
+      - proxy
+
+  # Tunel Cloudflare. Włączany w /opt/haproxy/.env (COMPOSE_PROFILES i TUNNEL_TOKEN).
+  # W panelu Cloudflare jako usługę wpisz: http://haproxy:80
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    networks:
+      tunnel:
+        # HAProxy ufa nagłówkom tylko z tego adresu (cloudflare-ips.lst).
+        ipv4_address: 10.209.0.10
+
+networks:
+  proxy:
+    name: haproxy_net
+    external: true
+  tunnel:
+    name: cloudflared_net
+    ipam:
+      config:
+        - subnet: 10.209.0.0/24

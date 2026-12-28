@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "rsync $*" >>"$STUB_STATE/calls"
+[ ! -f "$STUB_STATE/fail-rsync" ]

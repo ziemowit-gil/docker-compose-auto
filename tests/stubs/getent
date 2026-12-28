@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+G="$STUB_STATE/group-docker"
+case "$*" in
+  "group docker") echo "docker:x:998:$(cat "$G" 2>/dev/null)" ;;
+  passwd) printf '%s\n' root:x:0:0::/root:/bin/bash www-data:x:33:33::/var/www:/bin/false ania:x:1000:1000::/home/ania:/bin/bash jan:x:1001:1001::/home/jan:/bin/bash ;;
+  "passwd brak") exit 2 ;;
+  *) echo "$2:x:0:0::$STUB_STATE/home:/bin/bash" ;;
+esac

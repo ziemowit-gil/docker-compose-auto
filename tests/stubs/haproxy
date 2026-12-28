@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+[[ ! -f "$STUB_STATE/fail-haproxy" ]] && exit 0
+# Pierwsza walidacja (preflight) przechodzi, następna nie.
+n=$(($(cat "$STUB_STATE/fail-haproxy") + 1)); echo "$n" >"$STUB_STATE/fail-haproxy"
+[[ $n -lt 2 ]]

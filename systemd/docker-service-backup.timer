@@ -1,0 +1,10 @@
+[Unit]
+Description=Codzienne kopie zapasowe usług docker-service
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

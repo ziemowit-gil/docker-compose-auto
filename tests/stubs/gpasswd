@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+G="$STUB_STATE/group-docker"; tr ',' '\n' <"$G" | grep -vx "$2" | paste -sd, - >"$G.n"; mv "$G.n" "$G"

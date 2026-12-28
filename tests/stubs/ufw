@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+F="$STUB_STATE/ufw"; touch "$F"; echo "ufw $*" >>"$STUB_STATE/calls"
+case "$1" in
+  allow) line="ufw ${*:1:$#-1} '${!#}'"; grep -qxF "$line" "$F" || echo "$line" >>"$F" ;;
+  delete) shift; awk -v p="ufw $* comment" 'index($0, p) != 1' "$F" >"$F.n"; mv "$F.n" "$F" ;;
+  show) cat "$F" ;;
+  status) echo "Status: inactive" ;;
+esac
