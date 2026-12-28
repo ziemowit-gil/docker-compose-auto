@@ -2,7 +2,7 @@
 # Testy na atrapach (bez Dockera, HAProxy i roota): bash tests/run.sh [część...]
 # Części nie zależą od siebie i działają równolegle, każda we własnym katalogu.
 set -uo pipefail
-PARTS=(core recovery frontend container networks tls ports firewall volumes links internal limits notify update users backup cloudflare panel operations account)
+PARTS=(nginx webports core recovery frontend container networks tls ports firewall volumes links internal limits notify update users backup cloudflare panel operations account)
 
 if [[ "${1:-}" != "--part" ]]; then
   [[ $# -eq 0 ]] || PARTS=("$@")
@@ -422,6 +422,76 @@ check "nic nie zmieniono" test "$(tree_hash)" = "$before"
 rm "$STUB_STATE/fail-pull"
 check "usunięcie" ds --remove app --yes
 check "tag posprzątany" fails test -e "$STUB_STATE/tag-app"
+}
+
+test_webports() {
+echo '80 nginx' >"$STUB_STATE/listening"
+check "port 80 zajęty przez nginx" fails ds -n web -i nginx -m subdomain -d w.example.com -p 80
+check "podpowiedź z nazwą programu" grep -q 'Port 80 zajmuje już inny program (nginx).*PROXY=nginx' "$OUT"
+check "HAProxy nie ruszony" fails grep -Eq 'systemctl (restart|reload)' "$STUB_STATE/calls"
+check "nic nie zostało" fails test -e "$BASE_DIR/web"
+check "usługa na porcie nadal możliwa" ds -n db -i postgres:16 -m port -e 5432 -p 5432
+check "bez prób zajęcia portu 80" fails grep -q 'bind.*:80$' "$HAPROXY_CONFD/00-docker-common.cfg"
+: >"$STUB_STATE/listening"
+check "wolny port 80" ds -n web -i nginx -m subdomain -d w.example.com -p 80
+echo '80 haproxy' >"$STUB_STATE/listening"
+check "własny HAProxy nie blokuje" ds -n web2 -i nginx -m subdomain -d w2.example.com -p 80
+echo '443 nginx' >>"$STUB_STATE/listening"
+check "port 443 zajęty" fails env HAPROXY_TLS_CERT=/x.pem bash "$DS" -n web3 -i nginx -m subdomain -d w3.example.com -p 80
+printf '\nfrontend turn\n    mode tcp\n    bind *:8443\n' >>"$HAPROXY_CFG"
+check "frontend tcp odrzucony" fails env HAPROXY_FRONTEND=turn bash "$DS" -n web4 -i nginx -m subdomain -d w4.example.com -p 80
+}
+
+test_nginx() {
+export PROXY=nginx HAPROXY_CERT_DIR="$ROOT/certs" CERTBOT_EMAIL=test@example.com CLOUDFLARE_IPS_FILE="$ROOT/cf.lst"
+mkdir -p "$NGINX_CONFD" "$ROOT/nginx/sites"
+printf 'server {\n  listen 80;\n  server_name stara.example.com www.stara.example.com;\n}\n' >"$ROOT/nginx/sites/stara"
+echo '80 nginx' >"$STUB_STATE/listening"
+C="$NGINX_CONFD/docker-service-web.conf"
+check "strona za nginx" ds -n web -i nginx -m subdomain -d w.example.com -p 80
+check "przekazanie do kontenera" grep -q 'proxy_pass http://127.0.0.1:20000;' "$C"
+check "HAProxy nietknięty" fails grep -q 'systemctl.*haproxy' "$STUB_STATE/calls"
+check "tylko przeładowanie nginx" grep -q 'systemctl reload nginx' "$STUB_STATE/calls"
+check "bez sieci wspólnej" fails grep -q haproxy_net "$BASE_DIR/web/compose.yaml"
+check "bez HTTPS przed certyfikatem" count 'server_name' "$C" 1
+before="$(cat "$C")"; check "ponowienie" ds -n web; check "plik bez zmian" test "$(cat "$C")" = "$before"
+check "zajęta domena odrzucona" fails ds -n web2 -i nginx -m subdomain -d www.stara.example.com -p 80
+check "wskazany plik" grep -q 'nginx/sites/stara' "$OUT"
+check "certyfikat" ds -n web --tls
+check "blok HTTPS" grep -q "ssl_certificate $ROOT/certs/w.example.com.pem;" "$C"
+check "przekierowanie z HTTP" grep -Fq 'return 301 https://$host$request_uri' "$C"
+touch "$STUB_STATE/renew-new"; check "odnowienie" ds --renew-certs; check "nowy PEM" grep -q CERT2 "$ROOT/certs/w.example.com.pem"
+check "Cloudflare" ds -n web --cloudflare
+check "adres klienta z Cloudflare" grep -q 'real_ip_header CF-Connecting-IP' "$C"
+check "lista zaufanych adresów" grep -q 'set_real_ip_from 173.245.48.0/20;' "$C"
+ds -n web --no-cloudflare
+echo 0 >"$STUB_STATE/fail-nginx"; before="$(cat "$C")"
+check "odrzucona konfiguracja" fails ds -n web -d nowa.example.com
+check "poprzednia przywrócona" test "$(cat "$C")" = "$before"
+rm "$STUB_STATE/fail-nginx"
+check "baza na porcie bez proxy" ds -n db -i postgres:16 -m port -e 5432 -p 5432
+check "port publikuje Docker" grep -q '"5432:5432"' "$BASE_DIR/db/compose.yaml"
+check "zmiana na wewnętrzną" ds -n db -m internal
+check "port zamknięty" fails grep -q 'ports:' "$BASE_DIR/db/compose.yaml"
+check "powiązanie" ds --link web:db
+check "sprawdzenie" ds --check
+
+export NGINX_HTTPS_LISTEN='127.0.0.1:82 proxy_protocol;127.0.0.1:81 proxy_protocol'
+printf 'frontend f\n  bind *:443,:::443 ssl crt /etc/haproxy/a.pem alpn h2\n' >"$HAPROXY_CFG"
+check "TLS bez katalogu w HAProxy odrzucone" fails ds -n bbb -i nginx -m subdomain -d b.example.com -p 80 --tls
+check "instrukcja" grep -q "Dopisz raz 'crt $ROOT/certs/'" "$OUT"
+sed -i.bak "s#a.pem#a.pem crt $ROOT/certs/#" "$HAPROXY_CFG"
+check "TLS w HAProxy przed nginx" ds -n bbb -i nginx -m subdomain -d b.example.com -p 80 --tls
+B="$NGINX_CONFD/docker-service-bbb.conf"
+check "nasłuch z proxy_protocol" grep -q 'listen 127.0.0.1:81 proxy_protocol;' "$B"
+check "bez certyfikatu w nginx" fails grep -q ssl_certificate "$B"
+check "adres klienta z proxy_protocol" grep -q 'real_ip_header proxy_protocol' "$B"
+check "HAProxy tylko przeładowany" test "$(grep -c 'systemctl reload haproxy' "$STUB_STATE/calls")" -ge 1 -a "$(grep -c 'systemctl restart haproxy' "$STUB_STATE/calls")" -eq 0
+check "haproxy.cfg bez zmian" grep -q "a.pem crt $ROOT/certs/ alpn" "$HAPROXY_CFG"
+check "Cloudflare za proxy_protocol odrzucone" fails ds -n bbb --cloudflare
+check "usunięcie" ds --remove bbb --yes
+check "plik usunięty" fails test -e "$B"
+check "cudza strona nietknięta" test -f "$ROOT/nginx/sites/stara"
 }
 
 test_limits() {

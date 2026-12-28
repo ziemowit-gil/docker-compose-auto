@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# -t: błąd, gdy plik zawiera INVALID; -T: wypisuje pliki jak prawdziwy nginx
+files=("$NGINX_CONFD"/*.conf "$ROOT"/nginx/sites/*)
+case "$1" in
+  -t) [[ ! -f "$STUB_STATE/fail-nginx" ]] || { n=$(($(cat "$STUB_STATE/fail-nginx") + 1)); echo "$n" >"$STUB_STATE/fail-nginx"; [[ $n -lt 2 ]] || exit 1; } ;;
+  -T) for f in "${files[@]}"; do [[ -f "$f" ]] && { echo "# configuration file $f:"; cat "$f"; }; done; exit 0 ;;
+esac

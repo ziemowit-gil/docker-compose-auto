@@ -26,6 +26,23 @@ fi
 : "${BACKUP_KEEP:=20}"
 : "${LOCK_FILE:=/run/lock/docker-service.lock}"
 
+# haproxy = dks sam prowadzi HAProxy; nginx = dks dopisuje strony do istniejącego nginx
+: "${PROXY:=haproxy}"
+: "${NGINX_CONFD:=/etc/nginx/conf.d}"
+: "${NGINX_BIN:=nginx}"
+: "${NGINX_UNIT:=nginx}"
+# Wartości dyrektyw listen, rozdzielone średnikami. Bez słowa ssl w HTTPS certyfikat
+# obsługuje HAProxy stojące przed nginx (np. BigBlueButton).
+: "${NGINX_HTTP_LISTEN:=80;[::]:80}"
+: "${NGINX_HTTPS_LISTEN:=443 ssl;[::]:443 ssl}"
+: "${NGINX_MAX_BODY:=1g}"
+if [[ "$PROXY" == "nginx" ]]; then
+  HAPROXY_RUNTIME=host HAPROXY_FRONTEND="" HAPROXY_TLS_CERT=""
+  : "${HAPROXY_CERT_DIR:=/etc/docker-service-certs}"
+  : "${HAPROXY_CERT_GID:=0}"
+  : "${CLOUDFLARE_IPS_FILE:=/etc/docker-service-cloudflare-ips.lst}"
+fi
+
 # host      = HAProxy jako usługa systemd na hoście
 # container = HAProxy w kontenerze podpiętym do $DOCKER_NETWORK
 : "${HAPROXY_RUNTIME:=host}"
@@ -350,6 +367,7 @@ require_name() {
 }
 
 validate_settings() {
+  [[ "$PROXY" == "haproxy" || "$PROXY" == "nginx" ]] || die "PROXY musi mieć wartość haproxy albo nginx."
   [[ "$HAPROXY_RUNTIME" == "host" || "$HAPROXY_RUNTIME" == "container" ]] \
     || die "HAPROXY_RUNTIME musi mieć wartość host albo container."
   [[ "$ALIAS_SCOPE" == "system" || "$ALIAS_SCOPE" == "user" ]] \
@@ -357,7 +375,7 @@ validate_settings() {
   if ! valid_subnet "$SUBNET_POOL" || [[ "$SUBNET_POOL" != *.0.0/16 ]]; then
     die "SUBNET_POOL musi mieć postać A.B.0.0/16."
   fi
-  if [[ -n "$HAPROXY_CERT_DIR" && -z "$HAPROXY_TLS_CERT" ]]; then
+  if [[ "$PROXY" == "haproxy" && -n "$HAPROXY_CERT_DIR" && -z "$HAPROXY_TLS_CERT" ]]; then
     die "HAPROXY_CERT_DIR wymaga też HAPROXY_TLS_CERT (ten sam katalog widziany przez HAProxy)."
   fi
 }
@@ -379,9 +397,16 @@ validate_tls_params() {
   if [[ "$MODE" != "subdomain" ]]; then
     [[ "$TLS" != "1" && "$CLOUDFLARE" != "1" ]] || die "--tls i --cloudflare działają tylko w trybie subdomain."
   fi
+  if [[ "$PROXY" == "nginx" && "$CLOUDFLARE" == "1" && "$NGINX_HTTPS_LISTEN" == *proxy_protocol* ]]; then
+    die "--cloudflare nie działa, gdy przed nginx stoi HAProxy (proxy_protocol): nginx nie odczyta prawdziwego adresu klienta."
+  fi
   [[ "$TLS" == "1" ]] || return 0
-  [[ "$HAPROXY_RUNTIME" == "container" && -z "$HAPROXY_FRONTEND" && -n "$HAPROXY_CERT_DIR" ]] \
-    || die "--tls wymaga HAProxy w kontenerze z ustawieniami z haproxy/docker-service.conf."
+  if [[ "$PROXY" == "nginx" ]]; then
+    require_upstream_certs
+  else
+    [[ "$HAPROXY_RUNTIME" == "container" && -z "$HAPROXY_FRONTEND" && -n "$HAPROXY_CERT_DIR" ]] \
+      || die "--tls wymaga HAProxy w kontenerze z ustawieniami z haproxy/docker-service.conf."
+  fi
   [[ -n "$CERTBOT_EMAIL" ]] || has_cert "$FQDN" || die "Ustaw CERTBOT_EMAIL w $CONFIG_FILE (adres konta Let's Encrypt)."
 }
 
@@ -742,7 +767,10 @@ port_listening() {
 
 allocate_local_port() {
   local p
-  [[ "$HAPROXY_RUNTIME" == "host" && "$MODE" != "internal" ]] || { LOCAL_PORT=""; return 0; }
+  if [[ "$HAPROXY_RUNTIME" != "host" || "$MODE" == "internal" || ( "$PROXY" == "nginx" && "$MODE" != "subdomain" ) ]]; then
+    LOCAL_PORT=""
+    return 0
+  fi
   [[ -z "$LOCAL_PORT" ]] || return 0
   for (( p = LOCAL_PORT_MIN; p <= LOCAL_PORT_MAX; p++ )); do
     if [[ -z "$(other_service_with LOCAL_PORT "$p")" ]] && ! port_listening "$p"; then
@@ -751,6 +779,36 @@ allocate_local_port() {
     fi
   done
   die "Brak wolnego portu w puli $LOCAL_PORT_MIN-$LOCAL_PORT_MAX."
+}
+
+# Czy port strony (80 lub 443) trzyma już program inny niż nasz HAProxy?
+web_port_blocked() {
+  if [[ "$HAPROXY_RUNTIME" == "container" ]]; then
+    ! docker port "$HAPROXY_CONTAINER" "$1/tcp" >/dev/null 2>&1 || return 1
+  elif grep -Eq "^[[:space:]]*bind[[:space:]].*:$1([[:space:]]|\$)" "$HAPROXY_CONFD/$COMMON_NAME.cfg" 2>/dev/null; then
+    return 1
+  fi
+  port_listening "$1"
+}
+
+port_owner() {
+  ss -Hltnp "sport = :$1" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1
+}
+
+require_web_port() {
+  ! foreign_bind "$1" || die "HAProxy ma już frontend na porcie $1. Wpisz jego nazwę jako HAPROXY_FRONTEND w $CONFIG_FILE."
+  ! web_port_blocked "$1" \
+    || die "Port $1 zajmuje już inny program ($(port_owner "$1")). Jeśli to nginx, ustaw PROXY=nginx w $CONFIG_FILE. Nic nie zmieniono."
+}
+
+# Reguły hdr(host) działają tylko w trybie HTTP.
+require_http_frontend() {
+  if awk -v fe="$HAPROXY_FRONTEND" '
+    /^[ \t]*(global|defaults|frontend|backend|listen)([ \t]|$)/ { inside = ($1 == "frontend" && $2 == fe) }
+    inside && $1 == "mode" && $2 == "tcp" { found = 1 }
+    END { exit !found }' "$HAPROXY_CFG"; then
+    die "Frontend '$HAPROXY_FRONTEND' działa w trybie tcp i nie rozróżnia domen. Jeśli za nim stoi nginx, ustaw PROXY=nginx w $CONFIG_FILE."
+  fi
 }
 
 # Czy port jest już zajęty przez konfigurację HAProxy spoza docker-service?
@@ -771,8 +829,13 @@ check_conflicts() {
   if [[ "$MODE" == "subdomain" ]]; then
     other="$(other_service_with FQDN "$FQDN")"
     [[ -z "$other" ]] || die "Domena $FQDN jest już używana przez usługę '$other'."
-    if [[ -z "$HAPROXY_FRONTEND" ]] && foreign_bind "$HTTP_PORT"; then
-      die "HAProxy ma już frontend na porcie $HTTP_PORT. Wpisz jego nazwę jako HAPROXY_FRONTEND w $CONFIG_FILE."
+    if [[ "$PROXY" == "nginx" ]]; then
+      require_free_server_name
+    elif [[ -n "$HAPROXY_FRONTEND" ]]; then
+      require_http_frontend
+    else
+      require_web_port "$HTTP_PORT"
+      if [[ -n "$HAPROXY_TLS_CERT" ]]; then require_web_port "$HTTPS_PORT"; fi
     fi
   elif [[ "$MODE" == "port" ]]; then
     other="$(other_service_with EXT_PORT "$EXT_PORT")"
@@ -782,7 +845,7 @@ check_conflicts() {
     fi
     other="$(other_service_with LOCAL_PORT "$EXT_PORT")"
     [[ -z "$other" ]] || die "Port $EXT_PORT jest portem lokalnym usługi '$other'."
-    ! foreign_bind "$EXT_PORT" || die "Port $EXT_PORT jest już używany w konfiguracji HAProxy."
+    [[ "$PROXY" == "nginx" ]] || ! foreign_bind "$EXT_PORT" || die "Port $EXT_PORT jest już używany w konfiguracji HAProxy."
     if [[ "$HAPROXY_RUNTIME" == "host" && "$EXT_PORT" != "$PREV_EXT_PORT" ]] && port_listening "$EXT_PORT"; then
       die "Port $EXT_PORT jest zajęty przez inny proces."
     fi
@@ -795,7 +858,7 @@ check_conflicts() {
     fi
   fi
 
-  if [[ "$MODE" == "internal" && "$(service_network)" == "$DOCKER_NETWORK" ]]; then
+  if [[ "$PROXY" == "haproxy" && "$MODE" == "internal" && "$(service_network)" == "$DOCKER_NETWORK" ]]; then
     die "Usługa wewnętrzna nie może należeć do wspólnej sieci $DOCKER_NETWORK."
   fi
   if docker container inspect "$NAME" >/dev/null 2>&1; then
@@ -804,6 +867,7 @@ check_conflicts() {
   fi
 
   local cfg="$HAPROXY_CONFD/$NAME.cfg"
+  if [[ "$PROXY" == "nginx" ]]; then cfg="$(nginx_file)"; fi
   if [[ -f "$cfg" ]] && ! is_managed_file "$cfg"; then
     die "$cfg już istnieje i nie został utworzony przez docker-service."
   fi
@@ -978,13 +1042,22 @@ write_env() {
   write_file "$target" 600 <"$tmp"
 }
 
+# nginx łączy się przez port na 127.0.0.1, więc nie potrzebuje sieci wspólnej dla wszystkich usług.
+uses_shared_network() { [[ "$PROXY" == "haproxy" && "$MODE" != "internal" ]]; }
+
+# Czy usługa w podanym trybie dostępu ma wpis w HAProxy lub nginx?
+needs_proxy() {
+  if [[ "$PROXY" == "nginx" ]]; then [[ "$1" == "subdomain" ]]; else [[ -n "$1" && "$1" != "internal" ]]; fi
+}
+
 # Poprzedni obraz ma własny tag, bo ten sam tag (np. latest) wskazuje już na nową wersję.
 rollback_tag() { printf 'docker-service-rollback:%s' "$NAME"; }
 running_image() { if [[ "$PINNED" == "1" ]]; then rollback_tag; else printf '%s' "$IMAGE"; fi; }
 container_image_id() { docker container inspect -f '{{.Image}}' "$NAME" 2>/dev/null || true; }
 
 render_compose() {
-  local vol link i=0
+  local vol link i=0 shared=0
+  if uses_shared_network; then shared=1; fi
   cat <<EOF
 $MANAGED_HEADER
 name: "$NAME"
@@ -1003,17 +1076,20 @@ EOF
   for vol in ${VOLUMES[@]+"${VOLUMES[@]}"}; do printf '      - "./%s"\n' "$vol"; done
   if [[ -n "$LOCAL_PORT" ]]; then
     printf '    ports:\n      - "127.0.0.1:%s:%s"\n' "$LOCAL_PORT" "$PORT"
+  elif [[ "$PROXY" == "nginx" && "$MODE" == "port" ]]; then
+    # nginx nie pośredniczy w ruchu TCP, więc port publikuje sam Docker.
+    printf '    ports:\n      - "%s%s:%s"\n' "$([[ "$BIND_ADDR" == "*" ]] || printf '%s:' "$BIND_ADDR")" "$EXT_PORT" "$PORT"
   fi
   printf '    networks:\n'
   # Usługa wewnętrzna nie wchodzi do sieci wspólnej, więc inne grupy jej nie widzą.
-  if [[ "$MODE" != "internal" ]]; then printf '      - proxy\n'; fi
-  if [[ "$(service_network)" != "$DOCKER_NETWORK" ]]; then printf '      - group\n'; fi
+  if [[ $shared -eq 1 ]]; then printf '      - proxy\n'; fi
+  if [[ $shared -eq 0 || "$(service_network)" != "$DOCKER_NETWORK" ]]; then printf '      - group\n'; fi
   for link in ${LINKS[@]+"${LINKS[@]}"}; do i=$((i + 1)); printf '      - link%s\n' "$i"; done
   printf '\nnetworks:\n'
-  if [[ "$MODE" != "internal" ]]; then
+  if [[ $shared -eq 1 ]]; then
     printf '  proxy:\n    name: "%s"\n    external: true\n' "$DOCKER_NETWORK"
   fi
-  if [[ "$(service_network)" != "$DOCKER_NETWORK" ]]; then
+  if [[ $shared -eq 0 || "$(service_network)" != "$DOCKER_NETWORK" ]]; then
     printf '  group:\n    name: "%s"\n    external: true\n' "$(service_network)"
   fi
   i=0
@@ -1153,7 +1229,7 @@ EOF
   fi
   [[ -z "$HAPROXY_FRONTEND" ]] || return 0
   rules="$(render_host_rules route)"
-  if [[ -z "$rules" ]] && foreign_bind "$HTTP_PORT"; then return 0; fi
+  if [[ -z "$rules" ]] && { foreign_bind "$HTTP_PORT" || web_port_blocked "$HTTP_PORT"; }; then return 0; fi
 
   printf '\nfrontend docker_http\n    bind %s:%s\n' "$BIND_ADDR" "$HTTP_PORT"
   if [[ -n "$HAPROXY_TLS_CERT" ]]; then
@@ -1421,6 +1497,182 @@ haproxy_apply() {
 }
 
 # ============================================================================
+# NGINX (PROXY=nginx)
+# ============================================================================
+nginx_file() { printf '%s/docker-service-%s.conf' "$NGINX_CONFD" "$NAME"; }
+nginx_common_file() { printf '%s/docker-service-00-common.conf' "$NGINX_CONFD"; }
+
+nginx_preflight() {
+  command -v "$NGINX_BIN" >/dev/null 2>&1 || die "Brak programu $NGINX_BIN."
+  [[ -d "$NGINX_CONFD" ]] || die "Brak katalogu $NGINX_CONFD. Ustaw NGINX_CONFD w $CONFIG_FILE."
+  mkdir -p "$BACKUP_DIR" "$ACME_WEBROOT" "$HAPROXY_CERT_DIR"
+  chmod 700 "$BACKUP_DIR" "$HAPROXY_CERT_DIR"
+  "$NGINX_BIN" -t >&2 || die "Obecna konfiguracja nginx zawiera błędy. Popraw ją przed użyciem skryptu."
+}
+
+# Dwie strony z tą samą domeną: nginx po cichu użyłby pierwszej.
+require_free_server_name() {
+  local file
+  file="$("$NGINX_BIN" -T 2>/dev/null | awk -v d="$FQDN" -v own="$(nginx_file)" '
+    /^# configuration file / { file = $4; sub(/:$/, "", file); next }
+    file != own && $1 == "server_name" { for (i = 2; i <= NF; i++) { n = $i; sub(/;$/, "", n); if (n == d && !found) found = file } }
+    END { print found }')"
+  [[ -z "$file" ]] || die "Domena $FQDN jest już w konfiguracji nginx: $file"
+}
+
+nginx_listen() {
+  local value
+  while IFS= read -r value; do
+    if [[ -n "$value" ]]; then printf '    listen %s;\n' "$value"; fi
+  done < <(tr ';' '\n' <<<"$1")
+}
+
+# nginx_location SCHEMAT: przekazanie ruchu do kontenera, także WebSocket
+nginx_location() {
+  cat <<EOF
+    location / {
+        proxy_pass http://127.0.0.1:$LOCAL_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto $1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$docker_service_connection;
+        proxy_read_timeout 1h;
+EOF
+  # Rejestr przyjmuje duże warstwy obrazów, więc nie buforujemy ich na dysku.
+  if [[ "$NAME" == "registry" ]]; then printf '        proxy_request_buffering off;\n'; fi
+  printf '    }\n'
+}
+
+nginx_limits() {
+  if [[ "$NAME" == "registry" ]]; then printf '    client_max_body_size 0;\n'; else printf '    client_max_body_size %s;\n' "$NGINX_MAX_BODY"; fi
+}
+
+nginx_cloudflare_rules() {
+  [[ "$CLOUDFLARE" == "1" ]] || return 0
+  # Adres tunelu dotyczy tylko HAProxy w kontenerze.
+  grep -Ev '^(#|$)' "$CLOUDFLARE_IPS_FILE" | grep -Fxv "$CLOUDFLARED_IP" | sed 's/.*/    set_real_ip_from &;/'
+  printf '    real_ip_header CF-Connecting-IP;\n'
+}
+
+render_nginx() {
+  local pem="$HAPROXY_CERT_DIR/$FQDN.pem"
+  printf '%s\n\nserver {\n' "$MANAGED_HEADER"
+  nginx_listen "$NGINX_HTTP_LISTEN"
+  printf '    server_name %s;\n' "$FQDN"
+  nginx_limits
+  nginx_cloudflare_rules
+  cat <<EOF
+    location ^~ /.well-known/acme-challenge/ {
+        default_type text/plain;
+        root $ACME_WEBROOT;
+    }
+EOF
+  if [[ "$CLOUDFLARE" == "1" ]]; then
+    # Przekierowanie zapętliłoby się, gdy Cloudflare łączy się z serwerem po HTTP.
+    nginx_location https
+  elif has_cert "$FQDN"; then
+    printf '    location / { return 301 https://$host$request_uri; }\n'
+  else
+    nginx_location http
+  fi
+  printf '}\n'
+
+  has_cert "$FQDN" || return 0
+  printf '\nserver {\n'
+  nginx_listen "$NGINX_HTTPS_LISTEN"
+  printf '    server_name %s;\n' "$FQDN"
+  nginx_limits
+  nginx_cloudflare_rules
+  if tls_in_nginx; then
+    printf '    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols TLSv1.2 TLSv1.3;\n' "$pem" "$pem"
+  elif [[ "$NGINX_HTTPS_LISTEN" == *proxy_protocol* ]]; then
+    printf '    set_real_ip_from 127.0.0.1;\n    real_ip_header proxy_protocol;\n'
+  fi
+  nginx_location https
+  printf '}\n'
+}
+
+write_nginx() {
+  write_file "$(nginx_common_file)" 644 <<EOF || return 1
+$MANAGED_HEADER
+map \$http_upgrade \$docker_service_connection {
+    default upgrade;
+    ''      close;
+}
+EOF
+  if [[ "$EXCLUDE_NAME" == "$NAME" || "$MODE" != "subdomain" ]]; then
+    rm -f "$(nginx_file)"
+  else
+    render_nginx | write_file "$(nginx_file)" 644
+  fi
+}
+
+nginx_restore() {
+  local file saved
+  for file in "$(nginx_file)" "$(nginx_common_file)"; do
+    saved="$1/${file##*/}"
+    if [[ -f "$saved" ]]; then cp -p "$saved" "$file"; else rm -f "$file"; fi
+  done
+}
+
+nginx_apply() {
+  local backup file
+  backup="$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)-$$-$NAME"
+  mkdir -p "$backup" || return 1
+  for file in "$(nginx_file)" "$(nginx_common_file)"; do
+    if [[ -f "$file" ]]; then cp -p "$file" "$backup/" || return 1; fi
+  done
+  if ! { write_nginx && "$NGINX_BIN" -t >&2; }; then
+    err "nginx odrzucił konfigurację. Przywracam poprzednią."
+    nginx_restore "$backup"
+    return 1
+  fi
+  if ! systemctl reload "$NGINX_UNIT"; then
+    err "Przeładowanie nginx nie powiodło się. Przywracam poprzednią konfigurację."
+    nginx_restore "$backup"
+    systemctl reload "$NGINX_UNIT" || err "nginx nie działa. Sprawdź: journalctl -u $NGINX_UNIT"
+    return 1
+  fi
+  log "nginx przeładowany. Pozostałe strony działają bez przerwy."
+  prune_backups
+}
+
+tls_in_nginx() { [[ "$NGINX_HTTPS_LISTEN" == *ssl* ]]; }
+
+# Certyfikat kończy się w HAProxy przed nginx: musi ono czytać nasz katalog.
+require_upstream_certs() {
+  ! tls_in_nginx || return 0
+  mkdir -p "$HAPROXY_CERT_DIR"
+  chmod 700 "$HAPROXY_CERT_DIR"
+  grep -Eq "^[[:space:]]*bind[[:space:]].*[[:space:]]crt[[:space:]]+${HAPROXY_CERT_DIR%/}/?([[:space:]]|\$)" "$HAPROXY_CFG" 2>/dev/null \
+    || die "Dopisz raz 'crt ${HAPROXY_CERT_DIR%/}/' do linii bind z portem 443 w $HAPROXY_CFG, sprawdź: haproxy -c -f $HAPROXY_CFG, i przeładuj HAProxy."
+}
+
+# Nowy certyfikat wczytuje HAProxy przed nginx; przeładowanie nie zrywa połączeń.
+upstream_reload() {
+  ! tls_in_nginx || return 0
+  "$HAPROXY_BIN" -c -f "$HAPROXY_CFG" >&2 && systemctl reload "$HAPROXY_UNIT"
+}
+
+# ============================================================================
+# WYBÓR PROXY
+# ============================================================================
+proxy_preflight() { if [[ "$PROXY" == "nginx" ]]; then nginx_preflight; else haproxy_preflight; fi; }
+proxy_apply() { if [[ "$PROXY" == "nginx" ]]; then nginx_apply; else haproxy_apply; fi; }
+
+# Po odnowieniu certyfikatów
+proxy_reload_certs() {
+  if [[ "$PROXY" == "nginx" ]]; then
+    "$NGINX_BIN" -t >&2 && systemctl reload "$NGINX_UNIT" && upstream_reload
+  else
+    haproxy_validate && haproxy_reload
+  fi
+}
+
+# ============================================================================
 # API CLOUDFLARE (OPCJONALNE)
 # ============================================================================
 cloudflare_token_set() { [[ -s "$CLOUDFLARE_TOKEN_FILE" ]]; }
@@ -1592,7 +1844,7 @@ issue_cert() {
     restore_cert "$FQDN"
     return 1
   fi
-  if ! haproxy_apply; then
+  if ! { { [[ "$PROXY" != "nginx" ]] || upstream_reload; } && proxy_apply; }; then
     restore_cert "$FQDN"
     return 1
   fi
@@ -1623,11 +1875,11 @@ cmd_renew_certs() {
     esac
   done
   if [[ ${#changed[@]} -gt 0 ]]; then
-    if haproxy_validate && haproxy_reload; then
+    if proxy_reload_certs; then
       log "Odnowiono: ${changed[*]}"
     else
       for fqdn in "${changed[@]}"; do restore_cert "$fqdn"; done
-      die "HAProxy odrzucił nowe certyfikaty. Poprzednie zostały przywrócone."
+      die "Serwer WWW odrzucił nowe certyfikaty. Poprzednie zostały przywrócone."
     fi
   fi
   # O zbliżającym się końcu ważności ostrzeże --check, więc jedna nieudana próba nie alarmuje.
@@ -1778,17 +2030,17 @@ EOF
 # POLECENIA
 # ============================================================================
 cmd_deploy() {
-  local healthy=1 cert_ok=1 dns_ok=1 uses_haproxy=0 old_image_id=""
+  local healthy=1 cert_ok=1 dns_ok=1 uses_proxy=0 old_image_id=""
   need NAME --name "Nazwa usługi" "" valid_name
   require_name "$NAME"
   load_existing
   change_volumes
   collect_params
   validate_params
-  # HAProxy dotyczy tylko usług, które są lub były widoczne z zewnątrz.
-  if [[ "$MODE" != "internal" || ( -n "$PREV_MODE" && "$PREV_MODE" != "internal" ) ]]; then
-    uses_haproxy=1
-    haproxy_preflight
+  # Wpis w proxy dotyczy tylko usług, które go potrzebują albo miały wcześniej.
+  if needs_proxy "$MODE" || needs_proxy "$PREV_MODE"; then
+    uses_proxy=1
+    proxy_preflight
   fi
   check_cloudflare_token
   check_conflicts
@@ -1807,13 +2059,13 @@ cmd_deploy() {
   write_env
   render_compose | write_file "$(compose_file "$NAME")" 644
   write_meta
-  ensure_network
+  if uses_shared_network; then ensure_network; fi
   ensure_service_network
   write_cloudflare_ips
   compose "$NAME" config -q
   log "Uruchamiam kontener '$NAME' ($IMAGE)"
   compose "$NAME" up -d --remove-orphans >&2
-  if [[ $uses_haproxy -eq 1 ]]; then haproxy_apply || die "Nie udało się skonfigurować HAProxy."; fi
+  if [[ $uses_proxy -eq 1 ]]; then proxy_apply || die "Nie udało się skonfigurować $PROXY."; fi
   ROLLBACK_ARMED=0
   if [[ -n "$old_image_id" ]]; then docker tag "$old_image_id" "$(rollback_tag)" || warn "Nie zachowano poprzedniej wersji obrazu."; fi
   rm -f "$(service_dir "$NAME")/.service.removed"
@@ -1871,7 +2123,7 @@ cmd_remove() {
   require_service "$NAME"
   confirm_remove
   MODE="$(meta_get "$(meta_file "$NAME")" MODE)"
-  if [[ "$MODE" != "internal" ]]; then haproxy_preflight; fi
+  if needs_proxy "$MODE"; then proxy_preflight; fi
   dir="$(service_dir "$NAME")"
   group="$(meta_get "$(meta_file "$NAME")" GROUP)"
   fqdn="$(meta_get "$(meta_file "$NAME")" FQDN)"
@@ -1879,8 +2131,8 @@ cmd_remove() {
   load_alias_owner "$(meta_file "$NAME")"
 
   EXCLUDE_NAME="$NAME"
-  if [[ "$MODE" != "internal" ]]; then
-    haproxy_apply || die "Nie udało się usunąć wpisu z HAProxy. Usługa pozostała bez zmian."
+  if needs_proxy "$MODE"; then
+    proxy_apply || die "Nie udało się usunąć wpisu z $PROXY. Usługa pozostała bez zmian."
   fi
   if [[ -f "$dir/compose.yaml" ]]; then
     compose "$NAME" down --remove-orphans >&2
@@ -1917,7 +2169,8 @@ cmd_lifecycle() {
       while IFS= read -r line; do
         if [[ "$line" == LINK=* ]]; then LINKS+=("${line#LINK=}"); fi
       done <"$(meta_file "$NAME")"
-      ensure_network
+      MODE="$(meta_get "$(meta_file "$NAME")" MODE)"
+      if uses_shared_network; then ensure_network; fi
       if [[ -n "$GROUP$NETWORK" ]]; then ensure_service_network; fi
       compose "$NAME" up -d >&2 ;;
     restart) compose "$NAME" restart >&2 ;;
@@ -1966,7 +2219,7 @@ cmd_list() {
 # Wiersze: port, rodzaj (proxy|service|local|system), właściciel, cel; rozdzielone tabulatorem.
 port_rows() {
   local meta name target
-  printf '%s\tproxy\tHAProxy\tHTTP\n' "$HTTP_PORT"
+  if [[ "$PROXY" == "haproxy" ]]; then printf '%s\tproxy\tHAProxy\tHTTP\n' "$HTTP_PORT"; fi
   if [[ -n "$HAPROXY_TLS_CERT" ]]; then printf '%s\tproxy\tHAProxy\tHTTPS\n' "$HTTPS_PORT"; fi
   for meta in "$BASE_DIR"/*/"$META_NAME"; do
     [[ -f "$meta" ]] || continue
@@ -2250,7 +2503,10 @@ find_problems() {
     fi
   done
 
-  if [[ "$HAPROXY_RUNTIME" == "container" ]]; then
+  if [[ "$PROXY" == "nginx" ]]; then
+    state=running
+    systemctl is-active --quiet "$NGINX_UNIT" || printf 'nginx\tnginx nie działa, więc żadna strona nie jest dostępna.\n'
+  elif [[ "$HAPROXY_RUNTIME" == "container" ]]; then
     state="$(docker container inspect -f '{{.State.Status}}' "$HAPROXY_CONTAINER" 2>/dev/null || echo brak)"
   else
     state=running

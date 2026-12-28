@@ -8,7 +8,7 @@ Pełna nazwa polecenia to `docker-service`. `dks` jest jej skrótem, oba działa
 
 ![Lista usług w panelu](docs/screeny/uslugi.jpg)
 
-> **Zanim użyjesz na produkcji:** testy sprawdzają skrypt na atrapach Dockera, HAProxy, Cloudflare i ufw. Pierwszą instalację zrób na serwerze testowym, według [listy kontrolnej](docs/test-na-serwerze.md).
+> **Zanim użyjesz na produkcji:** testy sprawdzają skrypt na atrapach Dockera, HAProxy, Cloudflare i ufw. Wygenerowane pliki przeszły kontrolę składni prawdziwym HAProxy 2.8, nginx 1.24 i Docker Compose, ale całość nie działała jeszcze na serwerze. Pierwszą instalację zrób na serwerze testowym, według [listy kontrolnej](docs/test-na-serwerze.md).
 
 ## Instalacja krok po kroku
 
@@ -22,7 +22,14 @@ Potrzebujesz serwera z Linuksem (systemd), Dockera z Compose v2 i Pythona 3.8 lu
 sudo ./install.sh --haproxy-container
 ```
 
-Masz już HAProxy na serwerze i chcesz go zostawić? Użyj samego `sudo ./install.sh` i przeczytaj [HAProxy na hoście](#haproxy-na-hoście).
+Jeśli porty 80 i 443 są już zajęte, instalator to wykryje i niczego nie zmieni. Wybierz wtedy inny wariant:
+
+| Co już działa na serwerze | Polecenie | Szczegóły |
+|---|---|---|
+| Nic na portach 80 i 443 | `sudo ./install.sh --haproxy-container` | |
+| nginx | `sudo ./install.sh --nginx` | [Serwer z nginx](#serwer-z-nginx) |
+| BigBlueButton (HAProxy i nginx) | `sudo ./install.sh --nginx` | [Serwer z BigBlueButton](#serwer-z-bigbluebutton) |
+| Własny HAProxy na portach 80 i 443 | `sudo ./install.sh` | [HAProxy na hoście](#haproxy-na-hoście) |
 
 **3. Otwórz panel.** Ze względów bezpieczeństwa działa tylko na samym serwerze, więc na swoim komputerze zestaw tunel SSH:
 
@@ -131,7 +138,7 @@ Widok pokazuje, co zajmuje porty na serwerze. Zmiana portu zewnętrznego odtwarz
 
 ![Rejestr obrazów](docs/screeny/rejestr.jpg)
 
-Własny magazyn obrazów Docker z hasłem i HTTPS. Wymaga HAProxy w kontenerze i ustawionego `CERTBOT_EMAIL`. Podaj domenę, a panel pokaże gotowe polecenia do wysłania pierwszego obrazu. Tej domeny nie prowadź przez proxy Cloudflare, bo ogranicza ono rozmiar wysyłanych plików.
+Własny magazyn obrazów Docker z hasłem i HTTPS. Wymaga HAProxy w kontenerze albo nginx i ustawionego `CERTBOT_EMAIL`. Podaj domenę, a panel pokaże gotowe polecenia do wysłania pierwszego obrazu. Tej domeny nie prowadź przez proxy Cloudflare, bo ogranicza ono rozmiar wysyłanych plików.
 
 ### Cloudflare
 
@@ -328,11 +335,54 @@ Potem włącz ją, zostawiając otwarte drugie połączenie SSH na wypadek pomy�
 sudo ufw enable
 ```
 
+## Serwer z nginx
+
+Gdy na serwerze działa już nginx, `dks` nie stawia własnego HAProxy, tylko dopisuje swoje strony do nginx:
+
+- Każda usługa z domeną dostaje plik `/etc/nginx/conf.d/docker-service-<nazwa>.conf`. Twoich plików `dks` nie zmienia.
+- Przed zmianą sprawdza konfigurację (`nginx -t`) i tylko ją przeładowuje, więc pozostałe strony działają bez przerwy. Po błędzie wraca poprzednia wersja.
+- Nie doda domeny, która jest już w konfiguracji nginx, i wskaże plik, w którym ją znalazł.
+- `--tls` działa od razu: nginx dostaje certyfikat Let's Encrypt, a timer go odnawia. Istniejących certyfikatów i certbota na serwerze nie rusza.
+- Usługi nie mają wspólnej sieci, więc grupy są od siebie naprawdę oddzielone.
+- W trybie `port` nginx nie pośredniczy: port otwiera bezpośrednio Docker, z pominięciem ufw. Użyj [zapory](#zapora-ubuntu-i-debian) z tego projektu albo trybu „Tylko wewnątrz”.
+- Tunel Cloudflare i jego obsługa w panelu wymagają HAProxy w kontenerze.
+
+### Serwer z BigBlueButton
+
+BigBlueButton trzyma port 443 przez HAProxy, które oddaje strony do nginx na porty 81 i 82. W `/etc/docker-service.conf` odkomentuj:
+
+```
+NGINX_HTTPS_LISTEN='127.0.0.1:82 proxy_protocol;127.0.0.1:81 proxy_protocol'
+```
+
+Żeby działało `--tls`, dopisz **raz** katalog certyfikatów do linii `bind` z portem 443 w `/etc/haproxy/haproxy.cfg`, przed `alpn`:
+
+```
+crt /etc/docker-service-certs/
+```
+
+Katalog musi istnieć, zanim sprawdzisz i przeładujesz HAProxy:
+
+```bash
+sudo install -d -m 700 /etc/docker-service-certs
+```
+
+```bash
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+```
+
+```bash
+sudo systemctl reload haproxy
+```
+
+Aktualizacja BigBlueButton może tę linię nadpisać. `--tls` przypomni o niej przy następnej usłudze, ale strony z certyfikatami z `dks` do tego czasu pokażą ostrzeżenie w przeglądarce. Opcja `--cloudflare` w tym układzie nie działa. Pierwszą zmianę zrób poza godzinami spotkań.
+
 ## HAProxy na hoście
 
 - Przy pierwszej usłudze skrypt dopisuje `/etc/haproxy/conf.d` do ustawień systemd i raz restartuje HAProxy. Później tylko przeładowuje konfigurację.
 - Jeśli HAProxy ma już frontend na porcie 80, wpisz jego nazwę jako `HAPROXY_FRONTEND` w `/etc/docker-service.conf`.
-- Własny certyfikat wskaż w `HAPROXY_TLS_CERT`. Opcja `--tls`, rejestr i tunel wymagają HAProxy w kontenerze.
+- Frontend musi działać w trybie `http`. W trybie `tcp` HAProxy nie widzi domen, więc `dks` odmówi zmiany.
+- Własny certyfikat wskaż w `HAPROXY_TLS_CERT`. Opcja `--tls`, rejestr i tunel wymagają HAProxy w kontenerze (`--tls` i rejestr działają też z nginx).
 - Na systemach z SELinux może być potrzebne `setsebool -P haproxy_connect_any 1`.
 
 ## Ustawienia
@@ -355,7 +405,8 @@ Są w `/etc/docker-service.conf`. Najczęściej zmieniane:
 | Objaw | Co zrobić |
 |---|---|
 | „Kontener nie działa stabilnie” | Zajrzyj do logów. Zwykle brakuje zmiennej, np. hasła do bazy. |
-| Strona zwraca 503 | Sprawdź port aplikacji w kontenerze. |
+| „Port 80 zajmuje już inny program” | Zajrzyj do tabeli wariantów w [instalacji](#instalacja-krok-po-kroku). |
+| Strona zwraca 503 lub 502 | Sprawdź port aplikacji w kontenerze. |
 | Aplikacja nie może zapisywać plików | Ustaw `--volume-owner` na użytkownika z opisu obrazu. |
 | Po dodaniu wolumenu zniknęły pliki aplikacji | Pusty katalog zasłonił pliki z obrazu. Odepnij go. |
 | Nie działa HAProxy | `sudo docker logs haproxy` |

@@ -1,6 +1,9 @@
 # Skopiuj do /etc/docker-service.conf (root, 644). Plik jest wczytywany przez Bash.
 # Odkomentuj tylko to, co różni się od wartości domyślnych.
 
+# --- Serwer z działającym nginx: zobacz nginx/docker-service.conf ---
+# PROXY=haproxy                              # haproxy albo nginx
+
 # --- HAProxy ---
 # HAPROXY_RUNTIME=host                       # host (systemd) albo container
 # HAPROXY_CFG=/etc/haproxy/haproxy.cfg       # ścieżka na hoście

@@ -196,6 +196,7 @@ def read_meta(path):
 
 
 CONFIG_KEYS = {
+    "PROXY": "haproxy",
     "HAPROXY_RUNTIME": "host", "HAPROXY_TLS_CERT": "", "HAPROXY_CERT_DIR": "", "HTTP_PORT": "80", "HTTPS_PORT": "443",
     "SERVICE_BACKUP_DIR": "/var/backups/docker-service-data", "SERVICE_BACKUP_REMOTE": "",
     "CLOUDFLARE_TOKEN_FILE": "/etc/docker-service-cloudflare.token", "HAPROXY_COMPOSE_DIR": "/opt/haproxy",
@@ -217,6 +218,8 @@ def settings():
                 key, _, value = item.partition("=")
                 if key in values and value:
                     values[key] = value
+        if values["PROXY"] == "nginx" and not values["HAPROXY_CERT_DIR"]:
+            values["HAPROXY_CERT_DIR"] = "/etc/docker-service-certs"
         config_cache.update(stamp=stamp, values=values)
     return config_cache["values"]
 
@@ -328,7 +331,7 @@ def list_networks():
         raise ApiError(502, "Nie udało się odczytać sieci Dockera.") from None
     users = {}
     for service in list_services():
-        shared = set() if service["mode"] == "internal" else {PROXY_NETWORK}
+        shared = set() if service["mode"] == "internal" or settings()["PROXY"] == "nginx" else {PROXY_NETWORK}
         for network in ({service["network"]} | shared) - {""}:
             users.setdefault(network, []).append(service["name"])
     networks = []

@@ -13,7 +13,7 @@ install_script() {
   install -D -m 644 "$SRC/cloudflare.py" /usr/local/lib/docker-service/cloudflare.py
   install -m 644 "$SRC/notify.py" /usr/local/lib/docker-service/notify.py
   # Tylko instalacja: kopie włącza administrator, a sprawdzanie zapis ustawień powiadomień.
-  install -m 644 "$SRC"/systemd/docker-service-backup.* "$SRC"/systemd/docker-service-check.* /etc/systemd/system/
+  install -m 644 "$SRC"/systemd/docker-service-backup.* "$SRC"/systemd/docker-service-check.* "$SRC"/systemd/docker-service-renew.* /etc/systemd/system/
   systemctl daemon-reload
   # Krótka nazwa; cudzego polecenia dks nie nadpisujemy.
   if [[ -L /usr/local/sbin/dks || -z "$(type -P dks)" ]]; then ln -sfn docker-service /usr/local/sbin/dks; fi
@@ -46,23 +46,46 @@ install_if_missing() {
   fi
 }
 
+require_free_port() {
+  local owner
+  # Nasz własny kontener HAProxy może już trzymać port przy ponownej instalacji.
+  ! docker port haproxy "$1/tcp" >/dev/null 2>&1 || return 0
+  owner="$(ss -Hltnp "sport = :$1" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1)"
+  [[ -z "$owner" ]] || die "Port $1 zajmuje już $owner. Jeśli to nginx, użyj: sudo ./install.sh --nginx"
+}
+
+# config_from PLIK WZORZEC: zakłada /etc/docker-service.conf, ale nie nadpisuje własnych ustawień.
+config_from() {
+  local target=/etc/docker-service.conf
+  if [[ -e "$target" ]] && ! grep -Eq "$2" "$target"; then
+    cmp -s "$SRC/docker-service.conf.example" "$target" \
+      || die "$target ma własne ustawienia. Dopisz do niego wartości z ${1#"$SRC"/} i uruchom ponownie."
+    rm "$target"
+  fi
+  install_if_missing "$1" "$target"
+}
+
+install_nginx_mode() {
+  docker compose version >/dev/null 2>&1 || die "Brak Docker Compose v2."
+  command -v nginx >/dev/null || die "Na serwerze nie ma nginx."
+  nginx -t || die "Obecna konfiguracja nginx zawiera błędy."
+  config_from "$SRC/nginx/docker-service.conf" '^PROXY=nginx'
+  systemctl daemon-reload
+  systemctl enable --now docker-service-renew.timer
+}
+
 install_haproxy_container() {
   docker compose version >/dev/null 2>&1 || die "Brak Docker Compose v2."
   if systemctl is-active --quiet haproxy; then
     die "HAProxy działa już jako usługa na hoście i zajmuje porty. Zatrzymaj ją (systemctl disable --now haproxy) albo użyj trybu host."
   fi
+  require_free_port 80
+  require_free_port 443
   if [[ -e /etc/haproxy/haproxy.cfg ]] && ! cmp -s "$SRC/haproxy/haproxy.cfg" /etc/haproxy/haproxy.cfg \
     && [[ ! -e /opt/haproxy/compose.yaml ]]; then
     die "/etc/haproxy/haproxy.cfg już istnieje. Przenieś go w inne miejsce, żeby użyć konfiguracji kontenerowej."
   fi
-  if [[ -e /etc/docker-service.conf ]] && ! grep -Eq '^HAPROXY_RUNTIME=container' /etc/docker-service.conf; then
-    if ! cmp -s "$SRC/docker-service.conf.example" /etc/docker-service.conf; then
-      die "/etc/docker-service.conf ma własne ustawienia. Dopisz do niego wartości z haproxy/docker-service.conf i uruchom ponownie."
-    fi
-    rm /etc/docker-service.conf
-  fi
-
-  install_if_missing "$SRC/haproxy/docker-service.conf" /etc/docker-service.conf
+  config_from "$SRC/haproxy/docker-service.conf" '^HAPROXY_RUNTIME=container'
   install_if_missing "$SRC/haproxy/haproxy.cfg" /etc/haproxy/haproxy.cfg
   install_if_missing "$SRC/haproxy/compose.yaml" /opt/haproxy/compose.yaml
   install -d -m 755 /etc/haproxy/conf.d
@@ -78,22 +101,25 @@ install_haproxy_container() {
   docker network inspect haproxy_net >/dev/null 2>&1 || docker network create haproxy_net >/dev/null
   (cd /opt/haproxy && docker compose up -d)
 
-  install -m 644 "$SRC"/systemd/docker-service-renew.* /etc/systemd/system/
   systemctl daemon-reload
   systemctl enable --now docker-service-renew.timer
 }
 
-PANEL=1 HAPROXY=0
+PANEL=1 HAPROXY=0 NGINX=0
 for arg in "$@"; do
   case "$arg" in
     --no-panel) PANEL=0 ;;
     --haproxy-container) HAPROXY=1 ;;
-    *) die "Nieznana opcja: $arg (dostępne: --no-panel, --haproxy-container)" ;;
+    --nginx) NGINX=1 ;;
+    *) die "Nieznana opcja: $arg (dostępne: --no-panel, --haproxy-container, --nginx)" ;;
   esac
 done
 
 [[ $EUID -eq 0 ]] || die "Uruchom przez sudo."
+[[ $HAPROXY -eq 0 || $NGINX -eq 0 ]] || die "Wybierz --haproxy-container albo --nginx."
+if [[ $HAPROXY -eq 1 || $NGINX -eq 1 ]]; then install -m 644 "$SRC"/systemd/docker-service-renew.* /etc/systemd/system/; fi
 if [[ $HAPROXY -eq 1 ]]; then install_haproxy_container; fi
+if [[ $NGINX -eq 1 ]]; then install_nginx_mode; fi
 install_script
 if [[ $PANEL -eq 1 ]]; then
   install_panel

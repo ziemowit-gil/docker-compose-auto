@@ -1,4 +1,8 @@
 #!/bin/sh
-[ "$1" = -Hltnp ] || exit 0
-echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
-echo 'LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=1,fd=4))'
+# Zajęte porty testu: $STUB_STATE/listening, wiersze "port program"
+case "$2" in
+  "sport = :"*) awk -v p="${2#sport = :}" '$1 == p { printf "LISTEN 0 128 0.0.0.0:%s 0.0.0.0:* users:((\"%s\",pid=9,fd=3))\n", $1, $2 }' "$STUB_STATE/listening" 2>/dev/null ;;
+  "") [ "$1" = -Hltnp ] || exit 0
+    echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+    echo 'LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=1,fd=4))' ;;
+esac
